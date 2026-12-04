@@ -9,11 +9,13 @@ signatures. Each streamed tool call's `extra_content` is therefore kept on its
 `tool_use` block and sent back unchanged.
 
 `GEMINI_API_KEY` may hold several comma-separated keys. A key that answers 429
-or 503 hands the request to the next key; the free tier limits each key.
+or 503 hands the request to the next key, and a request that shows no data
+after `HEDGE_AFTER_S` is raced against the next key; the first to answer wins.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import AsyncIterator
@@ -29,6 +31,27 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 # turns want the first token, not deliberation.
 DEFAULT_REASONING_EFFORT = "minimal"
 _RETRY_STATUSES = {429, 503}
+# Healthy first data arrives in 0.5-1.2 s (tool calls up to ~3 s); the free
+# tier sometimes holds an identical request for 12-54 s.
+HEDGE_AFTER_S = 1.5
+
+
+class _HTTPError(Exception):
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(status, detail)
+        self.status = status
+        self.detail = detail
+
+
+def _stream_error(lines: list[str]) -> _HTTPError:
+    """The error a stream carried in place of SSE data (status 502 if unparsable)."""
+    detail = "\n".join(lines)
+    try:
+        payload = json.loads(detail)
+        error = (payload[0] if isinstance(payload, list) else payload)["error"]
+        return _HTTPError(int(error["code"]), str(error.get("message", ""))[:500])
+    except (ValueError, KeyError, IndexError, TypeError):
+        return _HTTPError(502, detail[:500] or "stream ended before any data")
 
 
 def _text(content: Any) -> str:
@@ -136,6 +159,7 @@ class GeminiTransport:
         model: str | None = None,
         reasoning_effort: str | None = None,
         client: httpx.AsyncClient | None = None,
+        hedge_after: float = HEDGE_AFTER_S,
     ) -> None:
         self._keys = [key.strip() for key in api_keys.split(",") if key.strip()]
         if not self._keys:
@@ -155,25 +179,98 @@ class GeminiTransport:
             limits=httpx.Limits(keepalive_expiry=120.0),
         )
         self._key_index = 0
+        self._hedge_after = hedge_after
+
+    async def _connect(self, key: str, body: dict) -> tuple[httpx.Response, Any, str]:
+        """Open one stream and read up to its first SSE data line."""
+        request = self._client.build_request(
+            "POST", URL, json=body, headers={"Authorization": f"Bearer {key}"}
+        )
+        response = await self._client.send(request, stream=True)
+        try:
+            if response.status_code != 200:
+                detail = (await response.aread()).decode(errors="replace")[:500]
+                raise _HTTPError(response.status_code, detail)
+            lines = response.aiter_lines()
+            body_lines: list[str] = []
+            async for line in lines:
+                if line.startswith("data:"):
+                    return response, lines, line
+                body_lines.append(line)
+            raise _stream_error(body_lines)
+        except BaseException:
+            await response.aclose()
+            raise
+
+    async def _first_stream(self, body: dict) -> tuple[httpx.Response, Any, str]:
+        """Return the first key's stream that produces data.
+
+        Free-tier latency is erratic: one request measured 0.6 s and the
+        identical next one 12.5 s. A request with no data after `hedge_after`
+        seconds is raced against the next key; a 429/503 moves on at once.
+        """
+        count = len(self._keys)
+        order = [(self._key_index + i) % count for i in range(count)]
+        pending: dict[asyncio.Task, int] = {}
+        error: _HTTPError | None = None
+
+        started = 0
+
+        def start_next() -> None:
+            nonlocal started
+            index = order[started]
+            started += 1
+            pending[asyncio.create_task(self._connect(self._keys[index], body))] = index
+
+        start_next()
+        try:
+            while pending:
+                done, _ = await asyncio.wait(
+                    pending,
+                    timeout=self._hedge_after if started < count else None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    start_next()
+                    continue
+                for task in done:
+                    index = pending.pop(task)
+                    exc = task.exception()
+                    if exc is None:
+                        self._key_index = index
+                        winner = task.result()
+                        for other in done - {task}:
+                            if other.exception() is None:
+                                await other.result()[0].aclose()
+                        return winner
+                    if not isinstance(exc, _HTTPError) or exc.status not in _RETRY_STATUSES:
+                        raise exc
+                    error = exc
+                    if started < count:
+                        start_next()
+            assert error is not None
+            raise error
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def stream(self, request: dict) -> AsyncIterator[LLMEvent]:
         body = to_openai(request, model=self.model, reasoning_effort=self._effort)
         text = ""
         calls: dict[int, dict] = {}
         finish = None
-        for attempt in range(len(self._keys)):
-            key = self._keys[(self._key_index + attempt) % len(self._keys)]
-            headers = {"Authorization": f"Bearer {key}"}
-            async with self._client.stream("POST", URL, json=body, headers=headers) as response:
-                if response.status_code in _RETRY_STATUSES and attempt + 1 < len(self._keys):
-                    continue
-                if response.status_code != 200:
-                    detail = (await response.aread()).decode(errors="replace")[:500]
-                    raise RuntimeError(f"Gemini HTTP {response.status_code}: {detail}")
-                self._key_index = (self._key_index + attempt) % len(self._keys)
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
+        try:
+            response, lines, line = await self._first_stream(body)
+        except _HTTPError as exc:
+            raise RuntimeError(f"Gemini HTTP {exc.status}: {exc.detail}") from None
+        # Gemini reports overload (503) as a JSON error body appended to a
+        # 200 stream, after partial content. Skipping it would pass the cut-off
+        # text on as a complete answer.
+        stray: list[str] = []
+        try:
+            while True:
+                if line.startswith("data:"):
                     data = line[5:].strip()
                     if data == "[DONE]":
                         break
@@ -193,7 +290,16 @@ class GeminiTransport:
                         if part.get("extra_content"):
                             call["extra_content"] = part["extra_content"]
                     finish = choice.get("finish_reason") or finish
-            break
+                elif line.strip():
+                    stray.append(line)
+                line = await anext(lines, None)
+                if line is None:
+                    break
+        finally:
+            await response.aclose()
+        if stray:
+            error = _stream_error(stray)
+            raise RuntimeError(f"Gemini stream failed mid-answer: HTTP {error.status}: {error.detail}")
 
         tool_calls = tuple(
             ToolCall(

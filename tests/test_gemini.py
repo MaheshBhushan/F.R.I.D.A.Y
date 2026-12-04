@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
@@ -109,6 +110,59 @@ def test_rate_limited_key_falls_over_to_the_next_and_sticks():
     assert _run(transport, REQUEST)[-1].stop_reason == "end_turn"
     _run(transport, REQUEST)
     assert keys == ["k1", "k2", "k2"]
+
+
+def test_slow_key_is_hedged_by_the_next_and_the_winner_sticks():
+    keys: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["Authorization"].removeprefix("Bearer ")
+        keys.append(key)
+        if key == "slow":
+            await asyncio.sleep(5)
+        return httpx.Response(200, content=_sse({"choices": [{"delta": {"content": key}}]}))
+
+    transport = GeminiTransport(
+        "slow, fast",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        hedge_after=0.05,
+    )
+    started = time.perf_counter()
+    events = _run(transport, REQUEST)
+    assert time.perf_counter() - started < 2
+    assert [e.text for e in events if e.kind == "text"] == ["fast"]
+    _run(transport, REQUEST)
+    assert keys == ["slow", "fast", "fast"]
+
+
+_OVERLOADED = b'[{\n  "error": {\n    "code": 503,\n    "message": "high demand",\n    "status": "UNAVAILABLE"\n  }\n}\n]\n'
+
+
+def test_overload_error_inside_a_200_stream_is_not_a_complete_answer():
+    def handler(request: httpx.Request) -> httpx.Response:
+        partial = _sse({"choices": [{"delta": {"content": "A mutex is a lock that"}}]})
+        return httpx.Response(200, content=partial.replace(b"data: [DONE]\n\n", b"") + _OVERLOADED)
+
+    transport = GeminiTransport("k1", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    seen: list[str] = []
+
+    async def collect():
+        async for event in transport.stream(REQUEST):
+            seen.append(event.text)
+
+    with pytest.raises(RuntimeError, match="mid-answer: HTTP 503"):
+        asyncio.run(collect())
+    assert seen == ["A mutex is a lock that"]
+
+
+def test_overload_before_any_data_fails_over_to_the_next_key():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers["Authorization"] == "Bearer k1":
+            return httpx.Response(200, content=_OVERLOADED)
+        return httpx.Response(200, content=_sse({"choices": [{"delta": {"content": "ok."}}]}))
+
+    transport = GeminiTransport("k1,k2", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    assert [e.text for e in _run(transport, REQUEST) if e.kind == "text"] == ["ok."]
 
 
 def test_error_status_raises_without_leaking_the_key():

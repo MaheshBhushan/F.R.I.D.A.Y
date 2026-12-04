@@ -10,7 +10,7 @@
 
 FRIDAY listens for a wake word, transcribes speech, decides whether a request can be handled locally, and streams the answer back through speech. It is built for the questions and interruptions that happen while developing: “what branch am I on?”, “is the server running?”, “stop”, or a task that needs an LLM and tools.
 
-The key design choice is a three-tier router. Reflexes and machine-state queries stay local; only open-ended work reaches Claude. That keeps common turns fast and reduces API use. Recognized tools run without confirmation, while argument sanitization and an allowlist reject unsafe or unknown calls.
+The key design choice is a three-tier router. Reflexes and machine-state queries stay local; only open-ended work reaches the LLM (Gemini 3.5 Flash-Lite on the free tier by default). Speech is synthesized locally with Kokoro-82M. Recognized tools run without confirmation, while argument sanitization and an allowlist reject unsafe or unknown calls.
 
 > [!NOTE]
 > This is a Linux desktop project, not a cross-platform voice assistant. It expects a PipeWire/PulseAudio-compatible audio session and currently uses the bundled openWakeWord phrase **“alexa”** by default.
@@ -40,17 +40,19 @@ The key design choice is a three-tier router. Reflexes and machine-state queries
 - Linux with Python 3.11+
 - PipeWire or PulseAudio compatibility, including `pactl`
 - [uv](https://docs.astral.sh/uv/)
-- Deepgram and Anthropic API keys
+- A Deepgram API key (speech-to-text) and a Gemini API key (reasoning; the free tier works)
+- `espeak-ng` for Kokoro's phonemizer
 - `git` and `tmux` for workstation-state and agent features
 
 ```bash
 git clone https://github.com/MaheshBhushan/F.R.I.D.A.Y.git
 cd F.R.I.D.A.Y
 uv sync --dev
+uv run python -m friday.voice.kokoro download   # ~350 MB into ~/.friday/kokoro
 
 mkdir -p ~/.friday
-printf 'export DEEPGRAM_API_KEY=%s\nexport ANTHROPIC_API_KEY=%s\n' \
-  'YOUR_DEEPGRAM_KEY' 'YOUR_ANTHROPIC_KEY' > ~/.friday/env
+printf 'export DEEPGRAM_API_KEY=%s\nexport GEMINI_API_KEY=%s\n' \
+  'YOUR_DEEPGRAM_KEY' 'YOUR_GEMINI_KEY' > ~/.friday/env
 chmod 600 ~/.friday/env
 
 uv run friday doctor
@@ -96,15 +98,15 @@ uv run friday install --now
 ```mermaid
 flowchart TD
     Mic[Microphone] --> Wake[openWakeWord]
-    Wake --> STT[Deepgram STT + local VAD]
+    Wake --> STT[Deepgram Flux STT + local VAD]
     STT --> Router{Three-tier router}
     Router -->|Reflex| Local[Immediate local action]
     Router -->|State query| State[Local machine snapshot]
     Router -->|Reasoning| Ack[Play acknowledgement]
-    Ack --> Brain[Context + memory + Claude]
+    Ack --> Brain[Context + memory + Gemini]
     Brain --> Gate[Permission-gated tools]
     Gate --> Brain
-    Brain --> TTS[Streaming Deepgram Aura TTS]
+    Brain --> TTS[Local Kokoro TTS]
     Local --> Output[Response]
     State --> Output
     TTS --> Output
@@ -122,11 +124,14 @@ These are live measurements recorded in [`GOLIVE.md`](GOLIVE.md), not estimates.
 | Local VAD | 0.31 ms | Local WebRTC VAD |
 | Acknowledgement audible | 111.9 ms p99 | Real Aura acknowledgement bank and speaker |
 | State query | 36.9 ms | Real local snapshot, no LLM |
-| First content audio | 226 ms | Live Aura stream |
-| Reasoning TTFT | ~1.0–2.7 s | Live Claude Opus 5 turns |
+| First content audio (Aura) | 226 ms | Live Aura stream |
+| Kokoro sentence synthesis | 0.4× real time; ~0.7 s for a 1.5 s sentence | Local fp32 model, 8-core CPU, whole sentence per call |
+| Reasoning TTFT (Opus 5) | ~1.0–2.7 s (spans 2026-08 to 2026-10: p50 4.5 s) | Live Claude Opus 5 turns |
+| Reasoning TTFT (Gemini Flash-Lite, free tier) | median ~0.7 s; outliers 3–54 s | 8 FRIDAY prompts plus repeated tool-call probes, 2026-12-04 |
+| Request start after the final transcript | ~0.25 s (was p50 1.45 s while it waited for the ack) | Live assembled loop, `--text` turns |
 | Shutdown with turn in flight | 183 ms | Live assembled loop |
 
-The reasoning TTFT misses the original 300–600 ms target. The Opus 5 rows above predate two changes: reasoning now defaults to Claude Haiku 5.5, and the reasoning request starts while the acknowledgement plays instead of after it.
+On 2026-12-04, live `--text` reasoning turns without tools reached first content audio 1.8–2.3 s after the final transcript with Gemini and Kokoro; Opus 5 with Aura measured a p50 of 6.9 s. Free-tier slowdowns and the occasional mid-answer 503 still produce slow turns, and a reply ending in a 503 is reported as a failed turn.
 
 ## Local model comparison
 
@@ -146,8 +151,8 @@ repository in FRIDAY's working directory. Say “review staged changes in
 /home/me/My Project” to select another repository. Paths preserve case and spaces;
 matching single or double quotes around a path are optional.
 
-FRIDAY sends the staged diff to Claude and reads the findings through its existing
-speech pipeline. The command uses the configured Anthropic transport and API key.
+FRIDAY sends the staged diff to the configured reasoning backend and reads the
+findings through its existing speech pipeline.
 Unstaged edits and untracked files are excluded. Empty staging areas, invalid
 repositories, and diffs larger than 60,000 bytes produce a spoken message without
 a model request. The review does not run tests. Review turns have no tools and
@@ -203,7 +208,8 @@ src/friday/
 ├── tiers/       local state-query answering
 ├── tools/       tool registry, execution, and sanitisation
 ├── voice/       wake detection, STT, acknowledgements, and TTS
-├── brain.py     context assembly and Claude tool loop
+├── brain.py     context assembly and LLM tool loop
+├── gemini.py    Gemini reasoning transport (default)
 ├── loop.py      assembled end-to-end voice loop
 ├── memory.py    SQLite FTS5 memory
 ├── router.py    three-tier intent classifier
@@ -217,9 +223,13 @@ deploy/          systemd user-service template
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `DEEPGRAM_API_KEY` | Streaming STT and Aura TTS | required |
-| `ANTHROPIC_API_KEY` | Reasoning turns | required |
-| `FRIDAY_MODEL` | Claude model for reasoning turns | `claude-haiku-5-5` |
+| `DEEPGRAM_API_KEY` | Streaming STT (and Aura TTS when selected) | required |
+| `FRIDAY_LLM_BACKEND` | Reasoning backend: `gemini`, `anthropic` or `transformers` | `gemini` |
+| `GEMINI_API_KEY` | Gemini reasoning; several comma-separated keys fail over on rate limits | required for `gemini` |
+| `FRIDAY_GEMINI_MODEL` | Gemini model | `gemini-3.5-flash-lite` |
+| `FRIDAY_GEMINI_REASONING` | Gemini `reasoning_effort` | `minimal` |
+| `ANTHROPIC_API_KEY` | Claude reasoning | required for `anthropic` |
+| `FRIDAY_MODEL` | Claude model for the `anthropic` backend | `claude-haiku-5-5` |
 | `EXA_API_KEY` | Optional web search | unset |
 | `FRIDAY_GRAPH_CLIENT_ID` | Entra ID public-client app for the read-only Outlook tools | unset |
 | `FRIDAY_GRAPH_TENANT` | Entra tenant ID or `common` | `common` |
@@ -231,9 +241,13 @@ deploy/          systemd user-service template
 | `FRIDAY_AUTO_APPROVE` | Run recognized machine-changing and destructive tools without prompting (`1`/`0`). With `0`, the foreground daemon asks on the terminal and the systemd service denies them, since it has no terminal | `1` |
 | `FRIDAY_STT_MODEL` | Deepgram Flux model; use `flux-general-en` for English-only speech | `flux-general-multi` |
 | `FRIDAY_STT_KEYTERMS` | Comma-separated vocabulary to bias recognition toward (project names, tool names) | unset |
+| `FRIDAY_TTS_BACKEND` | Speech synthesis: `kokoro` (local, free) or `deepgram` (Aura) | `kokoro` |
+| `FRIDAY_KOKORO_VOICE` | Kokoro voice | `af_heart` |
+| `FRIDAY_KOKORO_MODEL` | Kokoro model file in `FRIDAY_KOKORO_DIR` | `kokoro-v1.0.onnx` |
+| `FRIDAY_KOKORO_DIR` | Kokoro model directory | `~/.friday/kokoro` |
 | `FRIDAY_TTS_VOICE` | Deepgram Aura voice model | `aura-2-asteria-en` |
 | `FRIDAY_READ_ROOTS` | Extra colon-separated directories `read_file` may read (e.g. project checkouts). Built-in roots are `~/Documents`, `~/Downloads`, `~/Desktop`, `~/notes`, `~/projects`, `~/code`, `~/src`, `~/workspace`, `/var/log`, `/proc`, `/sys`, `/tmp`; hidden files and dot-directories are always refused. After a turn reads a file, `web_search` and `screenshot` need approval that `FRIDAY_AUTO_APPROVE` does not cover. `open_app` launches only programs with a visible, non-terminal `.desktop` entry | unset |
-| `FRIDAY_SCREENSHOT` | Allow the `screenshot` tool to send the display to Claude for "what am I looking at" turns (`1`/`0`) | `1` |
+| `FRIDAY_SCREENSHOT` | Allow the `screenshot` tool to send the display to the reasoning model for "what am I looking at" turns (`1`/`0`) | `1` |
 | `FRIDAY_VAD_PAUSE_MS` | Local silence before entering possible-end state | `400` |
 | `FRIDAY_ENDPOINT_FAST_MS` | Total silence fallback for short complete commands | `650` |
 | `FRIDAY_ENDPOINT_PATIENT_MS` | Total silence fallback for long or incomplete speech | `1800` |
@@ -242,26 +256,27 @@ deploy/          systemd user-service template
 Endpoint values must satisfy `0 < VAD pause <= fast < patient <= max`; FRIDAY
 fails clearly during startup if they do not. Use `friday endpoint-test` with the
 daemon stopped to inspect live pause/resume and endpoint timing without calling
-Claude.
+the LLM.
 
 ## Verification
 
 ```bash
 uv run pytest -q
-# 463 passed
+# 666 passed
 
 uv run python -m friday --selftest
 uv run friday smoke
 uv run friday doctor
 ```
 
-External services are injected behind transport interfaces, so the automated suite does not make live Deepgram, Anthropic, Exa, or Microsoft Graph requests. Hardware and live-credential checks are documented separately in [`GOLIVE.md`](GOLIVE.md).
+External services are injected behind transport interfaces, so the automated suite does not make live Deepgram, Gemini, Anthropic, Exa, or Microsoft Graph requests. Hardware and live-credential checks are documented separately in [`GOLIVE.md`](GOLIVE.md).
 
 ## Known limitations
 
 - No bundled custom “Friday” wake model yet; the default wake phrase is “alexa”.
 - Focused-window detection is unavailable on KDE Wayland; screen questions go through the `screenshot` tool instead.
-- Dynamic TTS requires Deepgram; only acknowledgement clips are local.
+- Kokoro synthesizes a whole sentence before playing it, so a long first sentence delays first audio more than Aura's streamed output did.
+- On Gemini's free tier, Google may use prompts and responses to improve its products. Reasoning turns send machine state, recalled memory, tool output, screenshots, and staged diffs. Use a paid Gemini key or `FRIDAY_LLM_BACKEND=anthropic` for private material.
 - Playback interruption is wake-word based, not full duplex.
 - Echo-cancellation attenuation still needs a controlled hardware measurement.
 

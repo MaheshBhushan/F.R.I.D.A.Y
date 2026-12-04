@@ -91,8 +91,9 @@ async def test_request_is_ordered_static_first_volatile_last():
     # (ii) the cache breakpoint marks the end of the stable prefix
     assert request["system"][0]["cache_control"] == {"type": "ephemeral"}
     assert request["system"][0]["text"] == SYSTEM_PROMPT
-    # (iii) the volatile world-state block is the very last block
-    assert blocks[-1] == "user:world_state"
+    # (iii) the current request is the very last block, after world state
+    assert blocks[-2:] == ["user:world_state", "user:text"]
+    assert request["messages"][-1]["content"][-1]["text"] == "what is running"
 
 
 @sync
@@ -102,7 +103,7 @@ async def test_world_state_uses_summarize_not_a_raw_snapshot_dump():
     )
     context = await assembler.get("q")
     request = build_request("what is running", context=context)
-    volatile = request["messages"][-1]["content"][-1]["text"]
+    volatile = request["messages"][-1]["content"][0]["text"]
 
     assert volatile.startswith(WORLD_STATE_OPEN)
     assert context.world_state in volatile
@@ -357,7 +358,7 @@ async def test_null_memory_contributes_nothing_to_the_prompt():
     context = await assembler.get("q")
     assert context.memory == ""
     request = build_request("q", context=context)
-    assert "<recalled>" not in request["messages"][-1]["content"][-1]["text"]
+    assert "<recalled>" not in request["messages"][-1]["content"][0]["text"]
 
 
 @sync
@@ -368,7 +369,7 @@ async def test_injected_memory_lands_after_world_state():
 
     assembler = ContextAssembler(memory=StubMemory(), snapshot_fn=lambda: FAKE_SNAP)
     context = await assembler.get("q")
-    volatile = build_request("q", context=context)["messages"][-1]["content"][-1]["text"]
+    volatile = build_request("q", context=context)["messages"][-1]["content"][0]["text"]
     assert volatile.index(WORLD_STATE_OPEN) < volatile.index("<recalled>")
 
 
@@ -377,7 +378,7 @@ async def test_complete_assembles_context_itself_when_none_is_supplied():
     assembler = ContextAssembler(snapshot_fn=lambda: FAKE_SNAP)
     transport = FakeLLMTransport([ScriptedTurn(tokens=("hi",))])
     await _drain(complete("q", transport, assembler=assembler))
-    assert WORLD_STATE_OPEN in transport.requests[0]["messages"][-1]["content"][-1]["text"]
+    assert WORLD_STATE_OPEN in transport.requests[0]["messages"][-1]["content"][0]["text"]
 
 
 # --- (6) missing key --------------------------------------------------------
