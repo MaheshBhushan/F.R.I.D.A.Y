@@ -29,7 +29,9 @@ def test_fixed_suite_scores_quality_and_tool_routing():
     assert result["quality_pass"] is None
 
 
-def test_backend_selection_is_opt_in_and_validated(monkeypatch):
+def test_backend_selection_defaults_to_gemini_and_validates(monkeypatch):
+    import pytest
+
     from friday import local_transformers
 
     class StubTransformersTransport:
@@ -38,8 +40,14 @@ def test_backend_selection_is_opt_in_and_validated(monkeypatch):
 
     monkeypatch.setattr(local_transformers, "TransformersTransport", StubTransformersTransport)
     monkeypatch.delenv("FRIDAY_LLM_BACKEND", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "key-a, key-b")
+    assert configured_transport().__class__.__name__ == "GeminiTransport"
+    monkeypatch.setenv("FRIDAY_LLM_BACKEND", "anthropic")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     assert configured_transport().__class__.__name__ == "AnthropicTransport"
     monkeypatch.setenv("FRIDAY_LLM_BACKEND", "transformers")
     monkeypatch.setenv("FRIDAY_LOCAL_MODEL", "test/model")
     assert configured_transport().model == "test/model"
+    monkeypatch.setenv("FRIDAY_LLM_BACKEND", "gpt")
+    with pytest.raises(SystemExit):
+        configured_transport()

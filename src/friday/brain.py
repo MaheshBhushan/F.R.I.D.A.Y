@@ -131,19 +131,41 @@ class AnthropicTransport:
         )
 
 
+# Gemini 3.5 Flash-Lite on the free tier is the default: $0 per turn.
+DEFAULT_BACKEND = "gemini"
+# What each backend needs in the environment before the daemon can start.
+BACKEND_KEYS = {
+    "gemini": "GEMINI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "transformers": "FRIDAY_LOCAL_MODEL",
+}
+
+
+def llm_backend() -> str:
+    """FRIDAY_LLM_BACKEND, validated."""
+    backend = os.environ.get("FRIDAY_LLM_BACKEND", "").strip().lower() or DEFAULT_BACKEND
+    if backend not in BACKEND_KEYS:
+        raise SystemExit(f"error: unsupported FRIDAY_LLM_BACKEND: {backend}")
+    return backend
+
+
 def configured_transport() -> Transport:
-    """Select the hosted default or the opt-in local Transformers backend."""
-    backend = os.environ.get("FRIDAY_LLM_BACKEND", "anthropic").lower()
+    """Select the reasoning transport named by FRIDAY_LLM_BACKEND."""
+    backend = llm_backend()
+    if backend == "gemini":
+        from friday.gemini import GeminiTransport
+
+        return GeminiTransport(require_key("GEMINI_API_KEY"))
     if backend == "anthropic":
         return AnthropicTransport(_require_api_key())
-    if backend == "transformers":
-        model = os.environ.get("FRIDAY_LOCAL_MODEL")
-        if not model:
-            raise SystemExit("error: set FRIDAY_LOCAL_MODEL to a local or Hugging Face model ID")
-        from friday.local_transformers import TransformersTransport
+    model = os.environ.get("FRIDAY_LOCAL_MODEL")
+    if not model:
+        raise SystemExit("error: set FRIDAY_LOCAL_MODEL to a local or Hugging Face model ID")
+    from friday.local_transformers import TransformersTransport
 
-        return TransformersTransport(model)
-    raise SystemExit(f"error: unsupported FRIDAY_LLM_BACKEND: {backend}")
+    return TransformersTransport(model)
+
+
 @dataclass
 class ScriptedTurn:
     """One scripted transport response: tokens, then optional tool calls."""
@@ -502,8 +524,7 @@ def _require_api_key() -> str:
 
 
 async def _run_live(prompt: str) -> None:
-    api_key = _require_api_key()
-    transport = AnthropicTransport(api_key)
+    transport = configured_transport()
     assembler = ContextAssembler()
     span = start_turn("reasoning")
     assembler.prewarm(prompt, span=span)
@@ -526,7 +547,7 @@ async def _run_live(prompt: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m friday.brain")
-    parser.add_argument("--ask", help="run one real reasoning turn against the Anthropic API")
+    parser.add_argument("--ask", help="run one real reasoning turn on the configured backend")
     args = parser.parse_args()
 
     if args.ask:

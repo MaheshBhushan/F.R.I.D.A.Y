@@ -463,6 +463,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     Every item here corresponds to a failure this project has really had. The
     checks are ordered by dependency, so the first ✗ is the one to fix.
     """
+    from friday import brain
+
     problems = 0
     # Needed before the audio checks: whether a loaded echo-cancel module is
     # correct or a leak depends entirely on whether FRIDAY is running.
@@ -480,7 +482,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if env_file.exists():
         mode = env_file.stat().st_mode & 0o777
         check("~/.friday/env is 0600", mode == 0o600, f"mode {mode:o}")
-    for key in ("DEEPGRAM_API_KEY", "ANTHROPIC_API_KEY"):
+    for key in ("DEEPGRAM_API_KEY", brain.BACKEND_KEYS[brain.llm_backend()]):
         present = bool(os.environ.get(key))
         check(
             f"{key} in this shell",

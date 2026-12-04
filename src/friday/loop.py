@@ -895,15 +895,8 @@ class VoiceLoop:
 def build_live(*, speak: bool = True) -> VoiceLoop:
     """Wire the real transports. Raises if the keys aren't exported."""
     dg = os.environ.get("DEEPGRAM_API_KEY")
-    backend = os.environ.get("FRIDAY_LLM_BACKEND", "anthropic").lower()
-    anthropic = os.environ.get("ANTHROPIC_API_KEY")
-    required = [("DEEPGRAM_API_KEY", dg)]
-    if backend == "anthropic":
-        required.append(("ANTHROPIC_API_KEY", anthropic))
-    elif backend == "transformers":
-        required.append(("FRIDAY_LOCAL_MODEL", os.environ.get("FRIDAY_LOCAL_MODEL")))
-    else:
-        raise SystemExit(f"error: unsupported FRIDAY_LLM_BACKEND: {backend}")
+    backend_key = brain.BACKEND_KEYS[brain.llm_backend()]
+    required = [("DEEPGRAM_API_KEY", dg), (backend_key, os.environ.get(backend_key))]
     missing = [n for n, v in required if not v]
     if missing:
         raise SystemExit(
