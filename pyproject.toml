@@ -16,6 +16,10 @@ dependencies = [
     # deepgram-sdk, but relying on that would let a Deepgram bump silently
     # remove the control plane.
     "websockets>=12.0",
+    # Local Kokoro-82M TTS (replaces paid Aura). scipy is called directly for
+    # resampling 24 kHz -> 16 kHz; it was only transitive before.
+    "kokoro-onnx>=0.6.1",
+    "scipy>=1.13",
 ]
 
 [project.scripts]

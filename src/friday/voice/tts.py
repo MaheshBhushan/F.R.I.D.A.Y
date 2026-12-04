@@ -23,7 +23,7 @@ import contextlib
 import os
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Protocol
 
 from friday.core.env import require_key
@@ -33,6 +33,11 @@ from friday.voice import indicator
 SAMPLE_RATE = 16000  # linear16 mono, matches the mic path's sample rate
 CHUNK_MS = 60  # within the 40-80ms band that makes a fast preempt possible
 CHUNK_BYTES = int(SAMPLE_RATE * CHUNK_MS / 1000) * 2  # 16-bit samples
+# Audio may run this far ahead of playback (~30 s). Local Kokoro renders a
+# sentence at ~0.4x real time but only as a whole, so a short queue would hold
+# the next sentence's synthesis until the current one nearly finished playing
+# and leave a gap. The bound caps memory; `stop()` drains it for preempts.
+AUDIO_QUEUE_CHUNKS = 30_000 // CHUNK_MS
 
 # Sentence/clause boundary: greedily consume non-terminator text up to and
 # including a run of .!? , then trailing whitespace (or end of buffer). This
@@ -262,10 +267,7 @@ class TTSSpeaker:
         self._mic_gate = mic_gate
         self.chunk_ms = chunk_bytes / 2 / SAMPLE_RATE * 1000
 
-        # Bounded so a fast synthesizer can't dump an entire utterance into
-        # the queue before playback (and a preempt) get a chance to run --
-        # backpressure keeps the generation task genuinely in-flight.
-        self._audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=8)
+        self._audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=AUDIO_QUEUE_CHUNKS)
         self._stop_event = asyncio.Event()
         self._gen_task: asyncio.Task | None = None
         self._player_task: asyncio.Task | None = None
@@ -273,17 +275,26 @@ class TTSSpeaker:
         self.stopped = False
         self.last_write_time: float | None = None
 
-    async def speak(self, text_stream: AsyncIterator[str], *, span: TurnSpan | None = None) -> None:
+    async def speak(
+        self,
+        text_stream: AsyncIterator[str],
+        *,
+        span: TurnSpan | None = None,
+        before_play: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         """Consume `text_stream`, splitting on sentence boundaries, and play
         each sentence's audio as soon as it is synthesized -- overlapping
         with later tokens still arriving. Returns once playback of the whole
-        stream finishes, or once `stop()` preempts it."""
+        stream finishes, or once `stop()` preempts it.
+
+        `before_play` is awaited before the first write. Synthesis runs
+        meanwhile, so the first sentence is ready when the speaker frees up."""
         # Bind this utterance's queue and stop event locally and pass them to
         # the tasks. A cancelled _generate from a PREVIOUS utterance unwinds
         # after speak() has already reassigned these attributes, so a task that
         # reads self._audio_queue in its teardown would push its sentinel into
         # the NEW utterance's queue and stall it.
-        queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=8)
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=AUDIO_QUEUE_CHUNKS)
         stop_event = asyncio.Event()
         self._audio_queue = queue
         self._stop_event = stop_event
@@ -296,7 +307,7 @@ class TTSSpeaker:
         self._gen_task = asyncio.create_task(
             self._generate(text_stream, span, queue, stop_event)
         )
-        self._player_task = asyncio.create_task(self._play(queue, stop_event))
+        self._player_task = asyncio.create_task(self._play(queue, stop_event, before_play))
         try:
             await asyncio.gather(self._gen_task, self._player_task)
         except asyncio.CancelledError:
@@ -384,7 +395,10 @@ class TTSSpeaker:
         self,
         queue: asyncio.Queue[bytes | None],
         stop_event: asyncio.Event,
+        before_play: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        if before_play is not None:
+            await before_play()
         while True:
             chunk = await queue.get()
             if chunk is None or stop_event.is_set():

@@ -809,15 +809,18 @@ class VoiceLoop:
             if ack_task is not None:
                 await ack_task
             return
-        if ack_task is not None:
-            # Serialise: two streams on one speaker is two voices at once.
-            await ack_task
-        self._set_audio_state(AudioTurnState.SPEAKING, turn=span.turn_id)
+        async def _after_ack() -> None:
+            # Serialise playback: two streams on one speaker is two voices at
+            # once. Synthesis of the first sentence proceeds during the ack.
+            if ack_task is not None:
+                await ack_task
+            self._set_audio_state(AudioTurnState.SPEAKING, turn=span.turn_id)
+
         async with self._tts_factory() as transport:
             speaker = tts.TTSSpeaker(transport, mic_gate=self._mic_gate, output=self._audio_output)
             self._speaker = speaker
             try:
-                await speaker.speak(stream, span=span)
+                await speaker.speak(stream, span=span, before_play=_after_ack)
             finally:
                 self._speaker = None
                 if self.audio_state is AudioTurnState.SPEAKING:
@@ -903,6 +906,23 @@ def build_live(*, speak: bool = True) -> VoiceLoop:
             "error: missing " + ", ".join(missing) + ". Run: set -a; . ~/.friday/env; set +a"
         )
 
+    tts_backend = os.environ.get("FRIDAY_TTS_BACKEND", "").strip().lower() or "kokoro"
+    if tts_backend == "kokoro":
+        from friday.voice import kokoro
+
+        if speak:
+            try:
+                # Load + ONNX warmup now, not on the first spoken sentence.
+                kokoro.warm()
+            except RuntimeError as exc:
+                raise SystemExit(f"error: {exc}") from exc
+        tts_factory = kokoro.KokoroTransport
+    elif tts_backend == "deepgram":
+        def tts_factory() -> tts.SynthesisTransport:
+            return tts.DeepgramSpeakTransport(dg, **tts.env_tts_options())
+    else:
+        raise SystemExit(f"error: unsupported FRIDAY_TTS_BACKEND: {tts_backend}")
+
     from friday.memory import Memory
     from friday.session_memory import SessionMemory
 
@@ -930,7 +950,7 @@ def build_live(*, speak: bool = True) -> VoiceLoop:
 
     return VoiceLoop(
         stt_factory=stt.FluxTransportPool(dg, **stt.env_stt_options()),
-        tts_factory=lambda: tts.DeepgramSpeakTransport(dg, **tts.env_tts_options()),
+        tts_factory=tts_factory,
         llm_transport=brain.configured_transport(),
         assembler=assembler,
         memory=memory,

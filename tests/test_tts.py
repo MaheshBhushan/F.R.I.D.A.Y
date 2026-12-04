@@ -122,6 +122,8 @@ def _run_one_preempt(chunk_sleep_s: float, wait_before_stop_s: float) -> tuple:
 
         async def stream() -> AsyncIterator[str]:
             yield "Hello there, this is a long sentence that keeps going. "
+            # The LLM is still generating when the user stops it.
+            await asyncio.sleep(3600)
 
         task = asyncio.create_task(speaker.speak(stream()))
         # Vary the moment we preempt relative to the write cadence so some
