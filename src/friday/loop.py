@@ -15,9 +15,9 @@ Design notes that are not obvious from the call order:
   preserves self-wake protection without making FRIDAY impossible to stop.
 
 * **The ack is awaited before speech, not overlapped with it.** Two audio
-  streams on one speaker means two voices at once. The ack costs ~0.7s and
-  reasoning TTFT is 1.0-2.7s, so the ack has normally finished before the first
-  token exists -- overlapping synthesis would buy nothing and risk a collision.
+  streams on one speaker means two voices at once. The reasoning request does
+  not wait for the ack: it starts as the ack starts, and its tokens buffer
+  until the speaker is free, so the ack hides TTFT instead of adding to it.
 
 * **A turn that raises must not kill the loop.** Every failure is caught per
   turn, reported, and the loop re-arms. A voice assistant that exits on one bad
@@ -96,6 +96,42 @@ class HardStopDetected(Exception):
 def _normalize_wake_transcript(transcript: str) -> str:
     """Strip one leading wake phrase, including Deepgram's `fridaywhat`."""
     return _WAKE_PREFIX.sub("", transcript, count=1).strip()
+
+
+class _Prefetch:
+    """Runs an async token stream from construction instead of first iteration.
+
+    The reasoning request goes out while the ack plays. Iterating yields the
+    buffered tokens, then follows the live stream; a source exception re-raises
+    in the consumer. `cancel()` stops the source if the consumer quit early.
+    """
+
+    _END = object()
+
+    def __init__(self, source: Any) -> None:
+        self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._task = asyncio.create_task(self._pump(source))
+
+    async def _pump(self, source: Any) -> None:
+        try:
+            async for item in source:
+                self._queue.put_nowait(item)
+        except Exception as exc:  # noqa: BLE001 - re-raised by the consumer
+            self._queue.put_nowait(exc)
+            return
+        self._queue.put_nowait(self._END)
+
+    async def __aiter__(self) -> Any:
+        while True:
+            item = await self._queue.get()
+            if item is self._END:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    def cancel(self) -> None:
+        self._task.cancel()
 
 
 @dataclass
@@ -659,22 +695,25 @@ class VoiceLoop:
     async def _do_reasoning(self, transcript: str, span: TurnSpan, turn: Turn) -> None:
         if self._llm is None:
             return
-        # Ack first so the 1.0-2.7s TTFT is covered by a voice, not silence.
+        # Ack first so TTFT is covered by a voice, not silence.
         ack_task = asyncio.create_task(self._play(ACK_REASONING, span))
         result = brain.TurnResult()
         history = await self._memory_call("context_messages") or []
-        stream = brain.complete(
-            transcript,
-            self._llm,
-            assembler=self._assembler,
-            history=history,
-            approve=self._approve,
-            span=span,
-            result=result,
+        stream = _Prefetch(
+            brain.complete(
+                transcript,
+                self._llm,
+                assembler=self._assembler,
+                history=history,
+                approve=self._approve,
+                span=span,
+                result=result,
+            )
         )
         try:
             await self._speak_stream(stream, span, turn, ack_task)
         finally:
+            stream.cancel()
             if not ack_task.done():
                 ack_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

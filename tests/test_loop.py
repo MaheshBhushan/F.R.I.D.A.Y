@@ -9,6 +9,7 @@ from a snapshot that admitted it couldn't answer.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -156,6 +157,28 @@ def test_reasoning_turn_end_to_end(tmp_path):
     assert output.written > 0
     # The ack must be audible before any content audio, or she talks over herself.
     assert turn.stages["ack_audible"] < turn.stages["first_content_audio"]
+
+
+def test_reasoning_request_starts_while_the_ack_plays(tmp_path):
+    """The ack hides TTFT only if the request is already in flight while it
+    plays; waiting for the ack first adds its whole duration to every turn."""
+    lp, detector, _, _ = _build(
+        tmp_path, transcript_events=[_final("summarize my open pull requests")]
+    )
+    seen: list[bool] = []
+
+    def _slow_ack(name: str, span=None) -> None:
+        deadline = time.monotonic() + 2.0
+        while not lp._llm.requests and time.monotonic() < deadline:
+            time.sleep(0.005)
+        seen.append(bool(lp._llm.requests))
+
+    lp._play_ack = _slow_ack
+    turn = asyncio.run(lp.handle_detection(detector.start()))
+
+    assert turn.error is None
+    assert seen == [True]
+    assert turn.reply == "ok."
 
 
 def test_detector_rearms_after_every_turn(tmp_path):

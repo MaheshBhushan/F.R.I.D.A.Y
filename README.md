@@ -126,7 +126,7 @@ These are live measurements recorded in [`GOLIVE.md`](GOLIVE.md), not estimates.
 | Reasoning TTFT | ~1.0–2.7 s | Live Claude Opus 5 turns |
 | Shutdown with turn in flight | 183 ms | Live assembled loop |
 
-The reasoning TTFT misses the original 300–600 ms target. FRIDAY hides part of that delay with an acknowledgement; materially faster first content would require routing simple reasoning turns to a smaller model.
+The reasoning TTFT misses the original 300–600 ms target. The Opus 5 rows above predate two changes: reasoning now defaults to Claude Haiku 5.5, and the reasoning request starts while the acknowledgement plays instead of after it.
 
 ## Local model comparison
 
@@ -219,6 +219,7 @@ deploy/          systemd user-service template
 |---|---|---|
 | `DEEPGRAM_API_KEY` | Streaming STT and Aura TTS | required |
 | `ANTHROPIC_API_KEY` | Reasoning turns | required |
+| `FRIDAY_MODEL` | Claude model for reasoning turns | `claude-haiku-5-5` |
 | `EXA_API_KEY` | Optional web search | unset |
 | `FRIDAY_GRAPH_CLIENT_ID` | Entra ID public-client app for the read-only Outlook tools | unset |
 | `FRIDAY_GRAPH_TENANT` | Entra tenant ID or `common` | `common` |

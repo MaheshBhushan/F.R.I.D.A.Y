@@ -39,7 +39,9 @@ from friday.permissions import ApprovalCallback, PermissionDenied
 from friday.tools import TAINT_SOURCES, TOOL_SPECS, ToolOutcome, execute
 from friday.voice import indicator
 
-MODEL = "claude-opus-5"
+# Haiku 5.5 is 50x cheaper than Opus 5 per token ($0.10/$0.50 vs $5/$25 per
+# MTok). FRIDAY_MODEL selects another Claude model.
+DEFAULT_MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 4096
 MAX_TOOL_ROUNDS = 4
 
@@ -304,7 +306,7 @@ def build_request(
     history: list | None = None,
     tools: list[dict] | None = None,
     system: str = SYSTEM_PROMPT,
-    model: str = MODEL,
+    model: str | None = None,
     max_tokens: int = MAX_TOKENS,
 ) -> dict:
     """Assemble the request kwargs, static content first.
@@ -322,7 +324,7 @@ def build_request(
         user_content.append(volatile)
 
     return {
-        "model": model,
+        "model": model or os.environ.get("FRIDAY_MODEL", "").strip() or DEFAULT_MODEL,
         "max_tokens": max_tokens,
         # 1. stable: tool definitions
         "tools": tools,
