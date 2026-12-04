@@ -906,7 +906,7 @@ def build_live(*, speak: bool = True) -> VoiceLoop:
             "error: missing " + ", ".join(missing) + ". Run: set -a; . ~/.friday/env; set +a"
         )
 
-    tts_backend = os.environ.get("FRIDAY_TTS_BACKEND", "").strip().lower() or "kokoro"
+    tts_backend = os.environ.get("FRIDAY_TTS_BACKEND", "").strip().lower() or "deepgram"
     if tts_backend == "kokoro":
         from friday.voice import kokoro
 

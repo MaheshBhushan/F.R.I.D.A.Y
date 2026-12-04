@@ -73,11 +73,14 @@ class SynthesisTransport(Protocol):
     def synthesize(self, text: str) -> AsyncIterator[bytes]: ...
 
 
-DEFAULT_TTS_VOICE = "aura-2-asteria-en"
+# Aura-2 is Deepgram's newest TTS. Thalia is its featured voice for casual
+# assistant chat, and the bundled ack clips (voice/acks/SOURCE) are Thalia, so
+# replies and acks now share one voice.
+DEFAULT_TTS_VOICE = "aura-2-thalia-en"
 
 
 def env_tts_options() -> dict:
-    """FRIDAY_TTS_VOICE selects the Aura voice model (e.g. aura-2-thalia-en)."""
+    """FRIDAY_TTS_VOICE selects the Aura voice model (e.g. aura-2-asteria-en)."""
     return {"model": os.environ.get("FRIDAY_TTS_VOICE", DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE}
 
 

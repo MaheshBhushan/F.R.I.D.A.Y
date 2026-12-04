@@ -321,15 +321,17 @@ class Transport(Protocol):
     def __aiter__(self) -> AsyncIterator[TranscriptEvent]: ...
 
 
-DEFAULT_STT_MODEL = "flux-general-multi"
+# Flux English: 6% WER against 9% for flux-general-multi at the same ~475 ms
+# TTFT and ~90 ms to final segment (Coval 30-day benchmark, 2026-12-03).
+DEFAULT_STT_MODEL = "flux-general-en"
 
 
 def env_stt_options() -> dict:
     """Deepgram Flux options from the environment.
 
-    FRIDAY_STT_MODEL     -- e.g. `flux-general-en` if you only ever speak English
-                            to her; the multilingual model spends capacity on
-                            language identification you do not need.
+    FRIDAY_STT_MODEL     -- `flux-general-multi` to speak to her in Spanish,
+                            French, German, Hindi, Russian, Portuguese,
+                            Japanese, Italian or Dutch as well as English.
     FRIDAY_STT_KEYTERMS  -- comma-separated vocabulary to bias recognition
                             toward (project names, `tmux`, `pacman`, `Hermes`).
                             Flux accepts these as `keyterm`.
