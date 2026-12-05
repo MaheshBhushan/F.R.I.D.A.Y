@@ -315,3 +315,37 @@ def test_stop_is_fast_when_pactl_subscribe_ignores_sigterm(tmp_path, monkeypatch
         return loop.time() - started
 
     assert asyncio.run(scenario()) < 1.0
+
+
+def test_stop_is_fast_after_an_event_flood_fills_the_pipe(tmp_path, monkeypatch):
+    """A burst of recording-app events outran refresh(), the unread backlog
+    paused the pipe, and wait() then never saw stdout close: every stop took
+    the full 6 s drain. Reproduced in the live daemon with 150 parecord runs."""
+    fake = tmp_path / "pactl"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "[ \"$1\" = subscribe ] || exit 0\n"
+        "i=0\n"
+        "while [ $i -lt 6000 ]; do\n"
+        "  echo \"Event 'change' on source-output #$i\"\n"
+        "  i=$((i + 1))\n"
+        "done\n"
+        "while :; do sleep 0.05; done\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+
+    async def slow_inspect() -> str:
+        await asyncio.sleep(0.3)
+        return ""
+
+    async def scenario() -> float:
+        manager = AudioResourceManager(own_pid=1, inspect=slow_inspect)
+        await manager.start()
+        await asyncio.sleep(1.0)  # the backlog builds while refresh() is busy
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.wait_for(manager.stop(), timeout=5)
+        return loop.time() - started
+
+    assert asyncio.run(scenario()) < 1.0

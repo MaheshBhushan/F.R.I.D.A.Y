@@ -181,7 +181,7 @@ class AudioResourceManager:
                 )
                 assert proc.stdout is not None
                 while True:
-                    read = asyncio.create_task(proc.stdout.readline())
+                    read = asyncio.create_task(proc.stdout.read(65536))
                     tick = asyncio.create_task(asyncio.sleep(self._recheck))
                     try:
                         done, _ = await asyncio.wait(
@@ -192,12 +192,15 @@ class AudioResourceManager:
                                 t.cancel()
                         await asyncio.gather(read, tick, return_exceptions=True)
                     if read in done:
-                        line = await read
-                        if not line:
+                        chunk = await read
+                        if not chunk:
                             break
-                        # Client events matter too: a stream's properties can
-                        # land after the source-output event announcing it.
-                        if b"source-output" not in line and b"client" not in line:
+                        # One refresh per burst, not per line. A recording app
+                        # emits events faster than `pactl list` answers, so a
+                        # per-line refresh fell behind and the unread backlog
+                        # paused the pipe. Client events matter too: a stream's
+                        # properties can land after its source-output event.
+                        if b"source-output" not in chunk and b"client" not in chunk:
                             continue
                     await self.refresh()
             except asyncio.CancelledError:
@@ -206,16 +209,18 @@ class AudioResourceManager:
                 self.taken.clear()
                 self.free.set()          # fail open
             finally:
-                if proc is not None and proc.returncode is None:
-                    # SIGKILL, not SIGTERM. pactl handles SIGTERM in its main
-                    # loop, which never runs while it is blocked on a write or a
-                    # server round-trip, and `proc.wait()` then held every stop
-                    # for the full 6 s drain (journal 2026-12-05: stuck at
-                    # _watch > wait). A subscriber has no state to clean up.
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
+                if proc is not None:
+                    # SIGKILL, not SIGTERM: pactl handles SIGTERM in its main
+                    # loop, which never runs while it is blocked writing into a
+                    # full pipe. Then communicate(), not wait(): wait() also
+                    # waits for stdout to close, and a reader paused by a full
+                    # buffer never sees that EOF. Both held stops for the full
+                    # 6 s drain (journal 2026-12-05: stuck at _watch > wait).
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
                     with contextlib.suppress(Exception):
-                        await proc.wait()
+                        await asyncio.wait_for(proc.communicate(), timeout=1.0)
             await asyncio.sleep(self._recheck)
 
     async def start(self) -> None:
