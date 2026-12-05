@@ -287,3 +287,26 @@ def test_render_unit_rejects_template_without_placeholder():
 
     with pytest.raises(ValueError):
         cli.render_unit("[Service]\nExecStart=/usr/bin/true\n", Path("/x"))
+
+
+def test_status_names_a_gateway_refusal_instead_of_reporting_zeroes(monkeypatch, capsys):
+    refused = daemon.Status(
+        running=True,
+        healthy=False,
+        pid=42,
+        supervisor=daemon.Supervisor.SYSTEMD,
+        health={"ok": False, "error": {"message": "too many failed attempts; retry in 36s"}},
+        detail="active",
+    )
+    monkeypatch.setattr(daemon, "status", lambda: refused)
+    args = cli.build_parser().parse_args(["status"])
+
+    assert args.func(args) == 1
+    out = capsys.readouterr().out
+    assert "refused: too many failed attempts" in out
+    assert "voice loop" not in out
+
+
+def test_bare_friday_prints_help_when_piped(capsys):
+    assert cli.main([]) == 0
+    assert "<command>" in capsys.readouterr().out

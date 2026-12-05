@@ -20,6 +20,8 @@ dependencies = [
     # resampling 24 kHz -> 16 kHz; it was only transitive before.
     "kokoro-onnx>=0.6.1",
     "scipy>=1.13",
+    "rich>=14",
+    "rich-argparse>=1.7",
 ]
 
 [project.scripts]

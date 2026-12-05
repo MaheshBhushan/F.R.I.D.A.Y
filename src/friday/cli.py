@@ -28,9 +28,12 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from friday import daemon
+from rich_argparse import RichHelpFormatter
+
+from friday import daemon, ui
 from friday.core.paths import ENV_PATH, PROJECT_ROOT
 
 GREEN, RED, YELLOW, DIM, RESET = (
@@ -83,8 +86,10 @@ def cmd_start(args: argparse.Namespace) -> int:
         # what the user wanted was to watch her, and she is watchable.
         return _attach() if not getattr(args, "detach", False) else 0
 
-    print(_dim("starting…"), flush=True)
-    result = daemon.start(timeout=args.timeout)
+    if not ui.fancy():
+        print(_dim("starting…"), flush=True)
+    with ui.spinner("waking her up…"):
+        result = daemon.start(timeout=args.timeout)
     if result.healthy:
         info = result.health or {}
         print(
@@ -107,13 +112,15 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
-    ok, note = daemon.stop(timeout=args.timeout)
+    with ui.spinner("stopping…"):
+        ok, note = daemon.stop(timeout=args.timeout)
     print(f"{_mark(ok)} {note}")
     return 0 if ok else 1
 
 
 def cmd_restart(args: argparse.Namespace) -> int:
-    result = daemon.restart(timeout=args.timeout)
+    with ui.spinner("restarting…"):
+        result = daemon.restart(timeout=args.timeout)
     if result.healthy:
         print(f"{_mark(True)} restarted (pid {result.pid})")
         return _attach() if not getattr(args, "detach", False) else 0
@@ -189,7 +196,11 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    st = daemon.status()
+    with ui.spinner("checking on her…"):
+        st = daemon.status()
+        # Mic ownership is the thing most likely to explain "why isn't she
+        # answering", so it is worth the extra round trip.
+        mic = _call("state") if st.healthy and not args.json else None
     if args.json:
         print(
             json.dumps(
@@ -206,6 +217,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         )
         return 0 if st.healthy else 1
 
+    if ui.fancy():
+        ui.console.print(ui.status_panel(st, mic))
+        return 0 if st.healthy else 1
+
     print(
         f"{_mark(st.healthy or None if st.running else False)} "
         f"friday: {st.detail}" + (f" (pid {st.pid})" if st.pid else "")
@@ -216,6 +231,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         if st.running:
             print("  gateway     not answering")
         return 0 if st.healthy else 1
+    if info.get("ok") is False:
+        print(f"  gateway     refused: {(info.get('error') or {}).get('message', '?')}")
+        return 1
 
     print(f"  state       {info.get('state', '?')}")
     print(f"  uptime      {info.get('uptime_s', 0):.0f}s")
@@ -225,10 +243,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         + (f" ({info['invalidated']} preempted)" if info.get("invalidated") else "")
     )
     print(f"  clients     {info.get('clients', 0)}")
-
-    # Mic ownership is the thing most likely to explain "why isn't she
-    # answering", so it is worth the extra round trip.
-    mic = _call("state")
+    for name, value in (info.get("stack") or {}).items():
+        print(f"  {name:<11} {value}")
     if mic:
         detail = mic.get("mic_detail") or ""
         print(
@@ -427,13 +443,18 @@ def cmd_ask(args: argparse.Namespace) -> int:
     if not _require_running():
         return 2
     text = " ".join(args.text)
-    result = _call_or_report("ask", {"text": text, "speak": args.speak})
+    started = time.monotonic()
+    with ui.spinner("FRIDAY is thinking…"):
+        result = _call_or_report("ask", {"text": text, "speak": args.speak})
     if result is None:
         return 1
     if result.get("error"):
         print(f"{_mark(False)} {result['error']}", file=sys.stderr)
         return 1
     tier = result.get("tier") or "?"
+    if ui.fancy():
+        ui.console.print(ui.reply_panel(result.get("reply", ""), tier, time.monotonic() - started))
+        return 0
     print(f"{_dim(f'[{tier}]')} {result.get('reply', '')}")
     return 0
 
@@ -442,7 +463,9 @@ def cmd_say(args: argparse.Namespace) -> int:
     if not _require_running():
         return 2
     text = " ".join(args.text)
-    if _call_or_report("say", {"text": text}) is None:
+    with ui.spinner("speaking…"):
+        said = _call_or_report("say", {"text": text})
+    if said is None:
         return 1
     print(f"{_mark(True)} said: {text}")
     return 0
@@ -465,102 +488,119 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     """
     from friday import brain
 
-    problems = 0
-    # Needed before the audio checks: whether a loaded echo-cancel module is
-    # correct or a leak depends entirely on whether FRIDAY is running.
-    st = daemon.status()
+    sections: list[tuple[str, list[tuple[bool | None, str, str]]]] = []
+
+    def section(title: str) -> None:
+        sections.append((title, []))
 
     def check(label: str, good: bool | None, note: str = "") -> None:
-        nonlocal problems
-        if good is False:
-            problems += 1
-        print(f"  {_mark(good)} {label}" + (f"  {_dim(note)}" if note else ""))
+        sections[-1][1].append((good, label, note))
 
-    print("credentials")
-    env_file = ENV_PATH
-    check("~/.friday/env exists", env_file.exists(), str(env_file))
-    if env_file.exists():
-        mode = env_file.stat().st_mode & 0o777
-        check("~/.friday/env is 0600", mode == 0o600, f"mode {mode:o}")
-    for key in ("DEEPGRAM_API_KEY", brain.BACKEND_KEYS[brain.llm_backend()]):
-        present = bool(os.environ.get(key))
-        check(
-            f"{key} in this shell",
-            present or None,
-            "" if present else "not exported here (the daemon reads the env file)",
-        )
+    with ui.spinner("running checks…"):
+        # Needed before the audio checks: whether a loaded echo-cancel module
+        # is correct or a leak depends entirely on whether FRIDAY is running.
+        st = daemon.status()
 
-    print("audio")
-    default_source = _run_ok(["pactl", "get-default-source"])
-    check("pipewire answers", default_source is not None)
-    if default_source:
-        check(
-            "default source is a real input",
-            "monitor" not in default_source,
-            default_source.split(".")[-1] if default_source else "",
-        )
-        muted = _run_ok(["pactl", "get-source-mute", default_source])
-        check("default source unmuted", muted == "Mute: no", muted or "")
-    # Counted in Python, not with `grep -c`: grep exits 1 when the count is
-    # zero, so _run_ok() returned None for the healthy case and the check
-    # reported a leak precisely when there wasn't one.
-    modules = _run_ok(["pactl", "list", "short", "modules"])
-    loaded = modules is not None and "module-echo-cancel" in modules
-    # A lingering echo-cancel module renumbers every application's device list,
-    # which is what silently broke Chrome and VoiceWin for nine days. But
-    # FRIDAY loads it on demand herself, so it is only a *leak* when she is not
-    # running -- flagging her own working module would train the user to ignore
-    # this line, which is worse than not checking at all.
-    if st.running:
-        check(
-            "echo-cancel module",
-            None if loaded else True,
-            "loaded on demand by friday (expected)" if loaded else "not currently needed",
-        )
-    else:
-        check(
-            "no leaked echo-cancel module",
-            not loaded,
-            ""
-            if not loaded
-            else "friday is stopped, so this is a leak — unload it: "
-            "pactl unload-module module-echo-cancel",
-        )
-
-    print("gateway")
-    from friday.gateway.auth import TOKEN_PATH as token
-
-    if token.exists():
-        mode = token.stat().st_mode & 0o777
-        check("token file is 0600", mode == 0o600, f"mode {mode:o}")
-    else:
-        check("token file", None, "not created yet (minted on first start)")
-    check("daemon running", st.running or None, st.detail)
-    if st.running:
-        check(
-            "gateway healthy",
-            st.healthy,
-            "" if st.healthy else "up but not answering; see: friday logs",
-        )
-        if st.health:
+        section("credentials")
+        env_file = ENV_PATH
+        check("~/.friday/env exists", env_file.exists(), str(env_file))
+        if env_file.exists():
+            mode = env_file.stat().st_mode & 0o777
+            check("~/.friday/env is 0600", mode == 0o600, f"mode {mode:o}")
+        for key in ("DEEPGRAM_API_KEY", brain.BACKEND_KEYS[brain.llm_backend()]):
+            present = bool(os.environ.get(key))
             check(
-                "voice loop up",
-                bool(st.health.get("voice_loop")),
-                ""
-                if st.health.get("voice_loop")
-                else "usually a missing credential; see: friday logs",
+                f"{key} in this shell",
+                present or None,
+                "" if present else "not exported here (the daemon reads the env file)",
             )
 
-    print("supervisor")
-    who = daemon.supervisor()
-    check(
-        f"managed by {who.value}",
-        None,
-        "install the unit with: friday install"
-        if who is daemon.Supervisor.DIRECT
-        else daemon.UNIT_NAME,
-    )
+        section("audio")
+        default_source = _run_ok(["pactl", "get-default-source"])
+        check("pipewire answers", default_source is not None)
+        if default_source:
+            check(
+                "default source is a real input",
+                "monitor" not in default_source,
+                default_source.split(".")[-1] if default_source else "",
+            )
+            muted = _run_ok(["pactl", "get-source-mute", default_source])
+            check("default source unmuted", muted == "Mute: no", muted or "")
+        # Counted in Python, not with `grep -c`: grep exits 1 when the count is
+        # zero, so _run_ok() returned None for the healthy case and the check
+        # reported a leak precisely when there wasn't one.
+        modules = _run_ok(["pactl", "list", "short", "modules"])
+        loaded = modules is not None and "module-echo-cancel" in modules
+        # A lingering echo-cancel module renumbers every application's device
+        # list, which is what silently broke Chrome and VoiceWin for nine days.
+        # But FRIDAY loads it on demand herself, so it is only a *leak* when she
+        # is not running -- flagging her own working module would train the
+        # user to ignore this line, which is worse than not checking at all.
+        if st.running:
+            check(
+                "echo-cancel module",
+                None if loaded else True,
+                "loaded on demand by friday (expected)" if loaded else "not currently needed",
+            )
+        else:
+            check(
+                "no leaked echo-cancel module",
+                not loaded,
+                ""
+                if not loaded
+                else "friday is stopped, so this is a leak — unload it: "
+                "pactl unload-module module-echo-cancel",
+            )
 
+        section("gateway")
+        from friday.gateway.auth import TOKEN_PATH as token
+
+        if token.exists():
+            mode = token.stat().st_mode & 0o777
+            check("token file is 0600", mode == 0o600, f"mode {mode:o}")
+        else:
+            check("token file", None, "not created yet (minted on first start)")
+        check("daemon running", st.running or None, st.detail)
+        if st.running:
+            refusal = (st.health or {}).get("error") if (st.health or {}).get("ok") is False else None
+            check(
+                "gateway healthy",
+                st.healthy,
+                ""
+                if st.healthy
+                else f"refused: {refusal.get('message', '?')}"
+                if refusal
+                else "up but not answering; see: friday logs",
+            )
+            if st.healthy:
+                check(
+                    "voice loop up",
+                    bool(st.health.get("voice_loop")),
+                    ""
+                    if st.health.get("voice_loop")
+                    else "usually a missing credential; see: friday logs",
+                )
+
+        section("supervisor")
+        who = daemon.supervisor()
+        check(
+            f"managed by {who.value}",
+            None,
+            "install the unit with: friday install"
+            if who is daemon.Supervisor.DIRECT
+            else daemon.UNIT_NAME,
+        )
+
+    problems = sum(1 for _, rows in sections for good, _, _ in rows if good is False)
+    if ui.fancy():
+        ui.console.print(ui.checks_table(sections))
+        ui.console.print(ui.verdict(problems))
+        return 1 if problems else 0
+
+    for title, rows in sections:
+        print(title)
+        for good, label, note in rows:
+            print(f"  {_mark(good)} {label}" + (f"  {_dim(note)}" if note else ""))
     print()
     if problems:
         print(f"{_mark(False)} {problems} problem(s) found")
@@ -677,6 +717,8 @@ def cmd_stats(args: argparse.Namespace) -> int:
     summary = percentiles.summarize(records)
     if args.json:
         print(json.dumps(summary, indent=2))
+    elif ui.fancy():
+        ui.console.print(ui.stats_tables(summary))
     else:
         print(percentiles.format_table(summary))
     return 0
@@ -688,10 +730,11 @@ def cmd_stats(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="friday",
-        description="FRIDAY voice assistant.",
+        description="FRIDAY voice assistant. Run `friday` alone for the dashboard.",
         epilog="Run `friday doctor` first when something is wrong.",
+        formatter_class=RichHelpFormatter,
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
 
     p = sub.add_parser("start", help="start the daemon")
     p.add_argument(
@@ -748,7 +791,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_say)
 
     p = sub.add_parser("smoke", help="staged health check")
-    p.add_argument("--url", default=os.environ.get("FRIDAY_GATEWAY_URL", "ws://127.0.0.1:8765"))
+    from friday.gateway.client import DEFAULT_URL
+
+    p.add_argument("--url", default=DEFAULT_URL)
     p.add_argument("--ask", metavar="TEXT")
     p.add_argument(
         "--wait",
@@ -785,7 +830,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_hear)
 
-    p = sub.add_parser("endpoint-test", help="diagnose one VAD/Flux turn without Claude")
+    p = sub.add_parser("endpoint-test", help="diagnose one VAD/Flux turn without the LLM")
     p.set_defaults(func=cmd_endpoint_test)
 
     p = sub.add_parser("stats", help="latency percentiles per stage from the spans log")
@@ -806,12 +851,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rotate", action="store_true")
     p.set_defaults(func=cmd_token)
 
+    # Every subcommand, including the ones other modules register, gets the
+    # same coloured help as the top level.
+    for subparser in sub.choices.values():
+        subparser.formatter_class = RichHelpFormatter
     return parser
 
 
+def cmd_home(parser: argparse.ArgumentParser) -> int:
+    """`friday` with no command: banner, live status and the command map."""
+    if not ui.fancy():
+        parser.print_help()
+        return 0
+    with ui.spinner("checking on her…"):
+        st = daemon.status()
+        mic = _call("state") if st.healthy else None
+    ui.console.print(ui.home(st, mic))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     try:
+        if args.command is None:
+            return cmd_home(parser)
         return args.func(args)
     except KeyboardInterrupt:
         return 130

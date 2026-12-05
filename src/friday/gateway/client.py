@@ -36,9 +36,11 @@ import sys
 import time
 from typing import Any
 
-from friday.gateway.protocol import PROTOCOL_MAX, PROTOCOL_MIN
+from friday.gateway.protocol import DEFAULT_GATEWAY_PORT, PROTOCOL_MAX, PROTOCOL_MIN
 
-DEFAULT_URL = os.environ.get("FRIDAY_GATEWAY_URL", "ws://127.0.0.1:8765")
+DEFAULT_URL = os.environ.get("FRIDAY_GATEWAY_URL") or (
+    f"ws://127.0.0.1:{os.environ.get('FRIDAY_GATEWAY_PORT', DEFAULT_GATEWAY_PORT)}"
+)
 REQUEST_TIMEOUT_S = 30.0
 
 

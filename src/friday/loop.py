@@ -178,7 +178,11 @@ class VoiceLoop:
         speak_enabled: bool = True,
         follow_up: bool = True,
         endpoint_config: stt.EndpointConfig | None = None,
+        stack: dict[str, str] | None = None,
     ) -> None:
+        # What runs each stage, e.g. {"brain": "gemini · gemini-3.5-flash-lite"};
+        # reported by the gateway's health so `friday status` shows the truth.
+        self.stack = dict(stack or {})
         self._detector = detector
         self._stt_factory = stt_factory
         self._tts_factory = tts_factory
@@ -948,15 +952,34 @@ def build_live(*, speak: bool = True) -> VoiceLoop:
         answer = await asyncio.to_thread(input, "approve? [y/N] ")
         return answer.strip().lower() == "y"
 
+    llm = brain.configured_transport()
+    backend = brain.llm_backend()
+    model = {
+        "gemini": getattr(llm, "model", ""),
+        "anthropic": brain.claude_model(),
+        "transformers": os.environ.get("FRIDAY_LOCAL_MODEL", ""),
+    }[backend]
+    stt_options = stt.env_stt_options()
+    voice = (
+        f"kokoro · {kokoro.VOICE}"
+        if tts_backend == "kokoro"
+        else f"deepgram · {tts.env_tts_options()['model']}"
+    )
     return VoiceLoop(
-        stt_factory=stt.FluxTransportPool(dg, **stt.env_stt_options()),
+        stt_factory=stt.FluxTransportPool(dg, **stt_options),
         tts_factory=tts_factory,
-        llm_transport=brain.configured_transport(),
+        llm_transport=llm,
         assembler=assembler,
         memory=memory,
         session_memory=session_memory,
         approve=_approve,
         speak_enabled=speak,
+        stack={
+            "brain": f"{backend} · {model}",
+            "hearing": f"deepgram · {stt_options['model']}",
+            "voice": voice,
+            "wake": ", ".join(wake.default_models()),
+        },
     )
 
 

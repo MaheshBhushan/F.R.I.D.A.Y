@@ -43,6 +43,7 @@ from typing import Any
 from friday.core import events
 from friday.gateway import auth as gauth
 from friday.gateway.protocol import (
+    DEFAULT_GATEWAY_PORT,
     PROTOCOL_MAX,
     PROTOCOL_MIN,
     ErrorCode,
@@ -56,7 +57,7 @@ from friday.gateway.protocol import (
 from friday.voice import indicator
 
 DEFAULT_HOST = os.environ.get("FRIDAY_GATEWAY_HOST", "127.0.0.1")
-DEFAULT_PORT = int(os.environ.get("FRIDAY_GATEWAY_PORT", "8765"))
+DEFAULT_PORT = int(os.environ.get("FRIDAY_GATEWAY_PORT", DEFAULT_GATEWAY_PORT))
 
 # A client that connects and then says nothing is either broken or probing.
 # Holding the slot open forever lets an unauthenticated peer pin resources, so
@@ -340,6 +341,7 @@ class Gateway:
             "clients": sum(1 for c in self._clients.values() if c.connected),
             "turns": len(getattr(lp, "turns", []) or []) if lp else 0,
             "invalidated": getattr(lp, "invalidated", 0) if lp else 0,
+            "stack": dict(getattr(lp, "stack", {}) or {}) if lp else {},
         }
 
     async def _m_state(self, client: Client, params: dict) -> dict:

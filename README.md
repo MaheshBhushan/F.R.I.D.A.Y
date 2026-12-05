@@ -61,9 +61,10 @@ The repository is private, so cloning requires GitHub authentication. Keep `~/.f
 
 ## Usage
 
-In another terminal:
+In another terminal, `uv run friday` alone shows a dashboard: her live status, the models behind each stage, and the commands grouped by what you want to do. On a terminal, `status`, `doctor`, `ask` and `stats` draw cards, tables and spinners with [Rich](https://github.com/Textualize/rich); piped, they print the plain text that scripts parse.
 
 ```bash
+uv run friday
 uv run friday status
 uv run friday ask "what branch am I on"
 uv run friday ask --speak "what is running"
@@ -233,7 +234,7 @@ deploy/          systemd user-service template
 | `FRIDAY_GRAPH_TENANT` | Entra tenant ID or `common` | `common` |
 | `FRIDAY_WAKE_MODEL` | Comma-separated built-in names or custom model paths | `alexa` |
 | `FRIDAY_GATEWAY_HOST` | Gateway bind address | `127.0.0.1` |
-| `FRIDAY_GATEWAY_PORT` | Gateway port | `8765` |
+| `FRIDAY_GATEWAY_PORT` | Gateway port | `8766` |
 | `FRIDAY_INDICATOR` | Terminal speaking-state indicator | `1` |
 | `FRIDAY_LOG` | Runtime log level | `info` |
 | `FRIDAY_AUTO_APPROVE` | Run recognized machine-changing and destructive tools without prompting (`1`/`0`). With `0`, the foreground daemon asks on the terminal and the systemd service denies them, since it has no terminal | `1` |

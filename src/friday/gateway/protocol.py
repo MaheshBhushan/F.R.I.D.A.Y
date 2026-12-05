@@ -27,6 +27,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+# 8765 is the common websockets example port; memory-mcp also defaults to it
+# and holds it on the dev machine. FRIDAY_GATEWAY_PORT overrides.
+DEFAULT_GATEWAY_PORT = 8766
+
 # Bump MAX when adding a method or an event. Bump MIN only when dropping
 # support for an old shape -- that is the breaking change, and raising MIN is
 # how a client learns it must upgrade instead of failing in some subtler way

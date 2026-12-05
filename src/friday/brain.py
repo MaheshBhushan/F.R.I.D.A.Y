@@ -45,6 +45,12 @@ DEFAULT_MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 4096
 MAX_TOOL_ROUNDS = 4
 
+
+def claude_model() -> str:
+    """FRIDAY_MODEL, else DEFAULT_MODEL."""
+    return os.environ.get("FRIDAY_MODEL", "").strip() or DEFAULT_MODEL
+
+
 # How long an assembled context stays reusable. Longer than state.py's own 1s
 # snapshot TTL on purpose: within one utterance, a 5s-old snapshot is the
 # right trade against re-polling on the critical path.
@@ -348,7 +354,7 @@ def build_request(
     user_content.append({"type": "text", "text": transcript})
 
     return {
-        "model": model or os.environ.get("FRIDAY_MODEL", "").strip() or DEFAULT_MODEL,
+        "model": model or claude_model(),
         "max_tokens": max_tokens,
         # 1. stable: tool definitions
         "tools": tools,
