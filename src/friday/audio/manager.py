@@ -207,8 +207,13 @@ class AudioResourceManager:
                 self.free.set()          # fail open
             finally:
                 if proc is not None and proc.returncode is None:
+                    # SIGKILL, not SIGTERM. pactl handles SIGTERM in its main
+                    # loop, which never runs while it is blocked on a write or a
+                    # server round-trip, and `proc.wait()` then held every stop
+                    # for the full 6 s drain (journal 2026-12-05: stuck at
+                    # _watch > wait). A subscriber has no state to clean up.
                     with contextlib.suppress(ProcessLookupError):
-                        proc.terminate()
+                        proc.kill()
                     with contextlib.suppress(Exception):
                         await proc.wait()
             await asyncio.sleep(self._recheck)

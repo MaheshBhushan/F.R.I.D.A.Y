@@ -290,3 +290,28 @@ def test_describe_names_the_highest_priority_owner():
     text = m.describe()
     assert "zoom" in text and "P1_CALLS" in text
     assert "+1 more" in text
+
+
+def test_stop_is_fast_when_pactl_subscribe_ignores_sigterm(tmp_path, monkeypatch):
+    """A `pactl subscribe` that will not die on SIGTERM held every stop for the
+    whole 6 s shutdown drain."""
+    fake = tmp_path / "pactl"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "[ \"$1\" = subscribe ] || exit 0\n"
+        "trap '' TERM\n"
+        "while :; do sleep 0.05; done\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+
+    async def scenario() -> float:
+        manager = AudioResourceManager(own_pid=1)
+        await manager.start()
+        await asyncio.sleep(0.3)  # the subscriber is running
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.wait_for(manager.stop(), timeout=5)
+        return loop.time() - started
+
+    assert asyncio.run(scenario()) < 1.0

@@ -425,11 +425,26 @@ class DeepgramTransport:
     async def __aexit__(self, *exc_info: Any) -> bool | None:
         if self._listen_task is not None:
             self._listen_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._listen_task
+            # gather, not suppress(CancelledError): suppress would also swallow
+            # a cancellation aimed at *this* coroutine (a bounded close).
+            await asyncio.gather(self._listen_task, return_exceptions=True)
         if self._connect_cm is not None:
             await self._connect_cm.__aexit__(*exc_info)
         return None
+
+    async def abort(self) -> None:
+        """Close without the websocket handshake, for process exit.
+
+        A graceful close waits a full round trip for Deepgram's close frame
+        (~170 ms measured, most of an idle stop). Aborting the TCP transport
+        first makes the handshake see a lost connection and return at once;
+        the kernel would reset the socket at exit anyway.
+        """
+        websocket = getattr(self._connection, "_websocket", None)
+        tcp = getattr(websocket, "transport", None)
+        if tcp is not None:
+            tcp.abort()
+        await self.__aexit__(None, None, None)
 
     @property
     def connected(self) -> bool:
@@ -482,14 +497,18 @@ class FluxTransportPool:
         return await transport.__aenter__()
 
     async def close(self) -> None:
+        """Drop the warm socket at shutdown without waiting on Deepgram."""
         task, self._warm_task = self._warm_task, None
         if task is None:
             return
-        try:
-            transport, _ = await task
-        except (Exception, asyncio.CancelledError):
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             return
-        await transport.__aexit__(None, None, None)
+        if task.cancelled() or task.exception() is not None:
+            return
+        transport, _ = task.result()
+        await transport.abort()
 
 
 class _FluxLease:

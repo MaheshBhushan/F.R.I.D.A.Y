@@ -249,6 +249,9 @@ def test_flux_pool_reuses_live_warm_socket_and_replenishes_it():
         async def __aexit__(self, *_exc):
             self.connected = False
 
+        async def abort(self):
+            self.connected = False
+
     async def scenario():
         pool = FluxTransportPool("key", transport_factory=PooledFake)
         pool.prewarm()

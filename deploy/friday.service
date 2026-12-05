@@ -68,14 +68,15 @@ ExecStart="@ROOT@/.venv/bin/python" -m friday
 # Restart=always turned that into a crash loop.
 ExecStartPost="@ROOT@/.venv/bin/python" -m friday.gateway --smoke --wait 60
 
-# Sweep a leftover module-echo-cancel after the process is gone, however it
-# went. The in-process cleanup handles the normal case, but it cannot run at
-# all if the daemon was SIGKILLed, and it can be abandoned by the bounded
-# shutdown drain if a task refuses to stop. A leaked module renumbers every
-# other application's capture device list -- that is what silently cost Chrome
-# its microphone -- so this backstop is worth a subprocess on every stop.
+# Sweep a leftover module-echo-cancel after the process is gone, unless it
+# stopped cleanly. The in-process cleanup handles the normal case, but it
+# cannot run at all if the daemon was SIGKILLed, and it can be abandoned by the
+# bounded shutdown drain if a task refuses to stop (the app then exits 1). A
+# leaked module renumbers every other application's capture device list --
+# that is what silently cost Chrome its microphone. Skipped on SERVICE_RESULT
+# =success because the sweep's Python startup was a third of every stop.
 # `-` prefix: a failed sweep must not make `systemctl stop` report failure.
-ExecStopPost=-"@ROOT@/.venv/bin/friday" reap --quiet
+ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || exec "$$0" reap --quiet' "@ROOT@/.venv/bin/friday"
 
 Restart=always
 RestartSec=3

@@ -14,6 +14,7 @@ import contextlib
 import os
 import random
 import signal
+import sys
 
 from friday.core import events
 from friday.core.env import load_credentials
@@ -101,7 +102,7 @@ async def agent_loop(stop: asyncio.Event) -> None:
 SHUTDOWN_DRAIN_S = 6.0
 
 
-async def supervise(stop: asyncio.Event) -> None:
+async def supervise(stop: asyncio.Event) -> bool:
     """Run voice_loop and agent_loop concurrently and independently.
 
     Each loop runs as its own task so a blocking failure in one does not
@@ -146,11 +147,30 @@ async def supervise(stop: asyncio.Event) -> None:
     for task in done:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             task.result()
-    if still_running:
-        events.emit("shutdown", "abandoning tasks that would not stop",
-                    count=len(still_running),
-                    names=",".join(sorted(t.get_name() for t in still_running)),
-                    after=f"{SHUTDOWN_DRAIN_S}s")
+    if not still_running:
+        return True
+    events.emit("shutdown", "abandoning tasks that would not stop",
+                count=len(still_running),
+                names=",".join(sorted(t.get_name() for t in still_running)),
+                after=f"{SHUTDOWN_DRAIN_S}s")
+    # Name the await each unfinished task is parked on, or the next slow
+    # stop is as undiagnosable as the last one.
+    for task in asyncio.all_tasks():
+        if task is not asyncio.current_task() and not task.done():
+            events.emit("shutdown", "stuck", task=task.get_name(), at=_await_chain(task))
+    return False
+
+
+def _await_chain(task: asyncio.Task) -> str:
+    """`func:line` for each coroutine in the task's await chain, outermost first."""
+    hops = []
+    awaitable = task.get_coro()
+    while awaitable is not None and len(hops) < 25:
+        frame = getattr(awaitable, "cr_frame", None) or getattr(awaitable, "ag_frame", None)
+        if frame is not None:
+            hops.append(f"{frame.f_code.co_name}:{frame.f_lineno}")
+        awaitable = getattr(awaitable, "cr_await", None) or getattr(awaitable, "ag_await", None)
+    return ">".join(hops) or "?"
 
 
 def _install_signal_handlers(loop: asyncio.AbstractEventLoop, stop: asyncio.Event) -> None:
@@ -166,11 +186,11 @@ def _install_signal_handlers(loop: asyncio.AbstractEventLoop, stop: asyncio.Even
             pass
 
 
-async def run() -> None:
+async def run() -> bool:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     _install_signal_handlers(loop, stop)
-    await supervise(stop)
+    return await supervise(stop)
 
 
 async def run_selftest(turns: int) -> None:
@@ -201,6 +221,14 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(run_selftest(args.turns))
         return 0
 
+    clean = False
     with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(run())
-    return 0
+        clean = asyncio.run(run())
+    # Every resource is released by now: capture closed, echo-cancel
+    # unloaded, memory flushed. Interpreter teardown (module GC, PortAudio and
+    # onnxruntime atexit hooks) then costs ~200 ms of a stop for nothing, so
+    # skip it. Non-zero after abandoned tasks tells the unit's ExecStopPost to
+    # sweep echo-cancel, since their cleanup may not have run.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0 if clean else 1)
