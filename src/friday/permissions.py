@@ -82,8 +82,8 @@ class ApprovalRequest:
     risk: Risk
     arguments: dict
     action: str
-    # True when an auto-executing tool was escalated because the turn read
-    # local file content. FRIDAY_AUTO_APPROVE does not cover these.
+    # True when an exfil sink is called after the turn read local file content
+    # or private messages. FRIDAY_AUTO_APPROVE does not cover these.
     escalated: bool = False
 
     @property
@@ -125,7 +125,7 @@ async def authorize(
         risk=risk,
         arguments=dict(arguments),
         action=render_action(tool, arguments),
-        escalated=force_approval and risk in AUTO_EXECUTE,
+        escalated=force_approval,
     )
     if tool not in RISK:
         raise PermissionDenied(

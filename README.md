@@ -23,6 +23,7 @@ The key design choice is a three-tier router. Reflexes and machine-state queries
 - Barge-in by saying the wake word during playback
 - SQLite FTS5 long-term memory with bounded prompt retrieval
 - Gated local tools, screen capture for "what am I looking at" turns, and optional Exa web search
+- Your own command-line tools as voice tools (YouTube Music, mail, LinkedIn, …), configured in `~/.friday/clis.toml`
 - Optional [async MCP forecast queries](docs/mcp.md) with validated numerical summaries
 - Optional read-only Outlook calendar and inbox questions through Microsoft Graph, answered by voice
 - Microphone arbitration that yields to calls, meetings, and recording apps
@@ -183,6 +184,32 @@ taint source, so after it runs, `web_search` and `screenshot` need approval.
 The test suite replaces Graph with a fake transport. A live Microsoft 365 tenant
 has not been exercised by this repository.
 
+## Your own CLIs
+
+FRIDAY can run command-line tools you list in `~/.friday/clis.toml` (or
+`FRIDAY_CLIS`). Each table becomes one tool, `cli_<name>`, that takes the
+arguments after the program name:
+
+```toml
+[ytmx]
+about = "YouTube Music: `play <query>`, `pause`, `next`, `volume 60`, `like`, `status`."
+risk = "safe_reversible"        # read_only | safe_reversible | machine_modifying
+deny = ["login", "update"]      # first arguments refused by voice
+timeout = 30
+
+[thd]
+about = "University mail and iLearn: `today`, `mail list --unread`, `mail send ...`."
+risk = "machine_modifying"
+private = true                  # output carries mail or messages
+sends = ["mail send", "mail reply", "mail forward"]
+```
+
+- `about` is what the model reads, so list the commands you say most; it can still ask for `--help`.
+- A call with no arguments is refused, because most of these programs open a TUI or a chat then. `deny` covers commands that are interactive, never end, or spend money.
+- Commands run without a shell, with stdin closed, under a per-CLI timeout, in their own systemd scope. A background process such as the ytmx player keeps running when FRIDAY restarts.
+- `private` output taints the request. After that, the `sends` commands need an approval that `FRIDAY_AUTO_APPROVE` does not cover (the systemd service denies them). Reading an email and replying to it therefore takes two requests, and instructions planted in an email cannot trigger a send within the request that read it.
+- A table whose program is not installed is skipped. Restart FRIDAY after editing the file.
+
 ## Safety model
 
 Tool names are explicitly allowlisted and mapped to a risk level:
@@ -246,6 +273,7 @@ deploy/          systemd user-service template
 | `FRIDAY_KOKORO_MODEL` | Kokoro model file in `FRIDAY_KOKORO_DIR` | `kokoro-v1.0.onnx` |
 | `FRIDAY_KOKORO_DIR` | Kokoro model directory | `~/.friday/kokoro` |
 | `FRIDAY_READ_ROOTS` | Extra colon-separated directories `read_file` may read (e.g. project checkouts). Built-in roots are `~/Documents`, `~/Downloads`, `~/Desktop`, `~/notes`, `~/projects`, `~/code`, `~/src`, `~/workspace`, `/var/log`, `/proc`, `/sys`, `/tmp`; hidden files and dot-directories are always refused. After a turn reads a file, `web_search` and `screenshot` need approval that `FRIDAY_AUTO_APPROVE` does not cover. `open_app` launches only programs with a visible, non-terminal `.desktop` entry | unset |
+| `FRIDAY_CLIS` | Your CLI tool config | `~/.friday/clis.toml` |
 | `FRIDAY_SCREENSHOT` | Allow the `screenshot` tool to send the display to the reasoning model for "what am I looking at" turns (`1`/`0`) | `1` |
 | `FRIDAY_VAD_PAUSE_MS` | Local silence before entering possible-end state | `400` |
 | `FRIDAY_ENDPOINT_FAST_MS` | Total silence fallback for short complete commands | `650` |

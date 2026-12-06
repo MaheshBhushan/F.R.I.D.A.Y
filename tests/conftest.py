@@ -22,6 +22,10 @@ import signal
 
 import pytest
 
+# The tool registry loads $FRIDAY_HOME/clis.toml at import; tests must not
+# depend on which CLIs this machine has.
+os.environ.setdefault("FRIDAY_CLIS", os.devnull)
+
 DEFAULT_TIMEOUT_S = 60
 
 

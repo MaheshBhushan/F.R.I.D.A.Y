@@ -935,8 +935,9 @@ def build_live(*, speak: bool = True) -> VoiceLoop:
     assembler = brain.ContextAssembler(memory=memory)
 
     async def _approve(request) -> bool:
-        # An escalated call (web_search/screenshot after a file read in the
-        # same turn) is never auto-approved: it could carry file content out.
+        # An escalated call (web_search, screenshot or a CLI that can send,
+        # after the turn read a file or private messages) is never
+        # auto-approved: it could carry that content out.
         if auto_approve_enabled() and not request.escalated:
             return True
         if not sys.stdin.isatty():

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from friday import agents as coding_agents
-from friday.permissions import ApprovalCallback, PermissionDenied, authorize
+from friday.permissions import RISK, ApprovalCallback, PermissionDenied, authorize
 from friday.tools.sanitize import safe_argv, safe_path
 # Imported as a module, not `from ... import screenshot`: the function
 # would shadow the `friday.tools.screenshot` submodule attribute.
@@ -30,6 +30,7 @@ from friday.tools import screenshot as _screenshot
 from friday.tools.websearch import web_search
 from friday.tools.forecast import SPEC as FORECAST_SPEC, query_forecast
 from friday.tools import outlook as _outlook
+from friday.tools import clis as _clis
 
 # Tools whose results carry local file content into the conversation, and
 # tools that send conversation content to a third party. Once a turn has used
@@ -411,6 +412,26 @@ TOOL_SPECS: list[dict] = [
     _outlook.MAIL_SPEC,
 ]
 
+# The user's own CLIs ($FRIDAY_HOME/clis.toml), appended after the built-ins
+# so those keep their place in the cached prefix. Each gets its risk tier from
+# the config; one that reads mail or messages taints the turn, and its
+# configured sending commands are sinks that taint escalates.
+USER_CLIS = _clis.load()
+_CLI_BY_TOOL = {c.tool_name: c for c in USER_CLIS}
+for _cli in USER_CLIS:
+    TOOLS[_cli.tool_name] = _clis.tool_fn(_cli)
+    TOOL_SPECS.append(_clis.spec(_cli))
+    RISK[_cli.tool_name] = _cli.risk
+TAINT_SOURCES = TAINT_SOURCES | {c.tool_name for c in USER_CLIS if c.private}
+
+
+def is_exfil(name: str, arguments: dict) -> bool:
+    """Whether this call can carry the turn's content off the machine."""
+    cli = _CLI_BY_TOOL.get(name)
+    if cli is not None:
+        return cli.sends_with(arguments.get("args"))
+    return name in EXFIL_SINKS
+
 
 @dataclass
 class ToolOutcome:
@@ -445,14 +466,14 @@ async def execute(
     back as `is_error` outcomes so the model can see and recover from them --
     a denial is never silently dropped.
 
-    `tainted` means this turn already read local file content. Tools that send
-    data off the machine (`EXFIL_SINKS`) then need approval, so text planted in
-    a file cannot quietly ship that file out through a search query or a
-    screenshot."""
+    `tainted` means this turn already read local file content or private
+    messages. Calls that send data off the machine (`is_exfil`) then need
+    approval, so text planted in a file or an email cannot quietly ship it out
+    through a search query, a screenshot or a reply."""
     registry = TOOLS if registry is None else registry
     try:
         await authorize(name, arguments, approve,
-                        force_approval=tainted and name in EXFIL_SINKS)
+                        force_approval=tainted and is_exfil(name, arguments))
         fn = registry.get(name)
         if fn is None:
             raise PermissionDenied(f"unrecognised tool {name!r}: no implementation")
