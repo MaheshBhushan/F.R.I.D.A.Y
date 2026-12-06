@@ -17,7 +17,7 @@ import os
 import re
 import shlex
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
@@ -443,6 +443,9 @@ class ToolOutcome:
     # result is not text -- `screenshot` returns an image block.
     content: "str | list[dict]"
     is_error: bool = False
+    # The call's arguments, for callers that act on what a tool did (the voice
+    # loop keeps music paused after `ytmx pause`). Not sent to the model.
+    arguments: dict = field(default_factory=dict)
 
     def to_result_block(self) -> dict:
         return {
@@ -484,4 +487,4 @@ async def execute(
         return ToolOutcome(tool_use_id, name, f"BAD ARGUMENTS: {exc}", is_error=True)
     except Exception as exc:  # tool failures are data, not crashes
         return ToolOutcome(tool_use_id, name, f"ERROR: {type(exc).__name__}: {exc}", is_error=True)
-    return ToolOutcome(tool_use_id, name, content)
+    return ToolOutcome(tool_use_id, name, content, arguments=dict(arguments))

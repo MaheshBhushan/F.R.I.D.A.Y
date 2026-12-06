@@ -14,6 +14,8 @@ import re
 import subprocess
 import time
 
+from friday import music
+
 try:
     import psutil
 except ImportError:  # pragma: no cover - optional dep, degrade gracefully
@@ -228,6 +230,11 @@ def _focused_window() -> str | None:
     return None
 
 
+def _now_playing(out: str | None) -> str | None:
+    now = music.parse_status(out)
+    return now.describe() if now else None
+
+
 def snapshot() -> dict:
     """Return a structured snapshot of current machine/session state.
 
@@ -251,10 +258,13 @@ def snapshot() -> dict:
         ]
     )
     ss_proc = _popen(["ss", "-tlnp"])
+    music_argv = music.status_argv()
+    music_proc = _popen(music_argv) if music_argv else None
 
     git_toplevel_out = _collect(git_proc)
     tmux_out = _collect(tmux_proc)
     ss_out = _collect(ss_proc)
+    music_out = _collect(music_proc)
 
     git_state = _git_state(git_toplevel_out)
     snap = {
@@ -266,6 +276,7 @@ def snapshot() -> dict:
         "notable_processes": _notable_processes(),
         "resources": _resources(git_state["root"] if git_state else os.getcwd()),
         "focused_window": _focused_window(),
+        "music": _now_playing(music_out),
     }
 
     _cache = snap
@@ -311,6 +322,9 @@ def summarize(snap: dict) -> str:
         res_bits.append(f"disk free {res['disk_free_gb']}GB")
     if res_bits:
         lines.append("Resources: " + ", ".join(res_bits))
+
+    if snap.get("music"):
+        lines.append(f"YouTube Music: {snap['music']}")
 
     if not lines:
         return "No notable state detected."

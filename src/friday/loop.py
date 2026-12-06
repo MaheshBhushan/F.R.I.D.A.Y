@@ -42,7 +42,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from friday import brain, router
+from friday import brain, music, router
 from friday.audio import (
     AudioCaptureService,
     AudioResourceManager,
@@ -147,6 +147,9 @@ class Turn:
     interrupted: bool = False
     escalated: bool = False
     preempted: bool = False
+    # The turn paused or stopped the music on purpose, so the music it ducked
+    # at the wake word stays paused.
+    music_hold: bool = False
     error: str | None = None
     stages: dict = field(default_factory=dict)
 
@@ -215,6 +218,9 @@ class VoiceLoop:
         # arriving together would otherwise interleave their TTS into one
         # garbled stream and race on the shared speaker.
         self._text_lock = asyncio.Lock()
+        # This voice turn's "pause the music while we talk" step; its result
+        # says whether the music was playing (and so must be resumed).
+        self._duck_task: asyncio.Task | None = None
 
     # -- audio in ---------------------------------------------------------
 
@@ -451,6 +457,8 @@ class VoiceLoop:
         indicator.set_state(indicator.State.LISTENING)
         source = subscription or detection
         self._stt_subscription = subscription
+        # Off the critical path: STT starts at once, the pause lands ~70 ms in.
+        self._duck_task = asyncio.create_task(self._duck_music())
         follow_up = False
         try:
             turn.transcript = await self._transcribe(source, span)
@@ -496,8 +504,10 @@ class VoiceLoop:
                     self._detector.end_handoff(detection.live)
             self._settle_idle(turn=span.turn_id)
             self._finish_turn(turn, span)
+        music_on = await self._restore_music(turn)
         if (
             follow_up
+            and not music_on
             and self._capture is not None
             and self._stt_factory is not None
             and self._follow_up
@@ -507,6 +517,35 @@ class VoiceLoop:
         elif subscription is not None:
             self._arm_detector()
         return turn
+
+    # -- music ------------------------------------------------------------
+
+    async def _duck_music(self) -> bool:
+        """Pause the music for the duration of a voice turn. True if it was
+        playing, i.e. if the turn owes a resume."""
+        now = await music.status()
+        if now is None or now.paused:
+            return False
+        await music.run("pause")
+        return True
+
+    async def _restore_music(self, turn: Turn) -> bool:
+        """Resume music this turn ducked, unless the user paused it on purpose.
+        Returns whether music is playing afterwards: then the wake-free
+        follow-up window would transcribe the song, so it is skipped."""
+        task, self._duck_task = self._duck_task, None
+        ducked = False
+        if task is not None:
+            with contextlib.suppress(Exception):
+                ducked = await task
+        if ducked and not turn.music_hold:
+            await music.run("resume")
+            return True
+        return await self._music_playing()
+
+    async def _music_playing(self) -> bool:
+        now = await music.status()
+        return now is not None and not now.paused
 
     async def _transcribe(
         self,
@@ -567,6 +606,8 @@ class VoiceLoop:
     async def _follow_up_window(self) -> None:
         """Listen for wake-free turns until suspended or explicitly cancelled."""
         while self.audio_state is not AudioTurnState.SUSPENDED:
+            if await self._music_playing():
+                break  # a song in the room is not a follow-up question
             assert self._capture is not None
             subscription = self._capture.subscribe_live()
             self._stt_subscription = subscription
@@ -685,15 +726,37 @@ class VoiceLoop:
     async def _do_reflex(self, decision, span: TurnSpan, turn: Turn) -> None:
         action = router.dispatch_tier1(decision)
         turn.action = action
-        if (
-            action in ("stop_playback", "cancel_last_action")
-            and self._speaker is not None
-            and self._speaker.is_speaking
-        ):
+        if action.startswith(router.MUSIC_PREFIX):
+            await self._do_music(tuple(action[len(router.MUSIC_PREFIX):].split()), span, turn)
+            return
+        speaking = self._speaker is not None and self._speaker.is_speaking
+        if action in ("stop_playback", "cancel_last_action") and speaking:
             self._speaker.stop()
             turn.interrupted = True
+        elif action == "stop_playback":
+            # "Stop" with FRIDAY silent means the music: keep a ducked song
+            # paused, and pause one that is playing.
+            turn.music_hold = True
+            if await self._music_playing():
+                await music.run("pause")
         name = _ACK_ONLY_ACTIONS.get(action, ACK_REFLEX)
         await self._play(name, span)
+        span.mark("task_complete")
+
+    async def _do_music(self, args: tuple[str, ...], span: TurnSpan, turn: Turn) -> None:
+        """A player command: run ytmx directly, then ack or say the answer."""
+        if args[0] in music.HOLD_COMMANDS:
+            turn.music_hold = True
+        ducked = False
+        if self._duck_task is not None:
+            with contextlib.suppress(Exception):
+                ducked = await self._duck_task
+        text = await music.perform(args, ducked=ducked)
+        if text:
+            turn.reply = text
+            await self._say_text(text, span, turn)
+        else:
+            await self._play(ACK_REFLEX, span)
         span.mark("task_complete")
 
     async def _do_reasoning(self, transcript: str, span: TurnSpan, turn: Turn) -> None:
@@ -723,6 +786,8 @@ class VoiceLoop:
             with contextlib.suppress(asyncio.CancelledError):
                 await ack_task
             turn.reply = result.text
+            if any(not o.is_error and music.holds(o.name, o.arguments) for o in result.outcomes):
+                turn.music_hold = True
 
     # -- audio out --------------------------------------------------------
 

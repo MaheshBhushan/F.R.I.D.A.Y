@@ -25,8 +25,12 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 
+from friday import music as _music
 from friday.core.spans import TurnSpan
 from friday.tiers import intent as _intent
+
+# Prefix of a REFLEX decision that drives the YouTube Music player.
+MUSIC_PREFIX = "music:"
 
 
 class Tier(Enum):
@@ -149,6 +153,11 @@ def classify(text: str, is_final: bool = True) -> RouteDecision:
         # Tier 3 task ("stop" -> "stop the dev server"). Wait for more.
         return RouteDecision(tier=None, matched=exact1)
 
+    if is_final:
+        music_args = _music.match(norm)
+        if music_args is not None:
+            return RouteDecision(tier=Tier.REFLEX, matched=MUSIC_PREFIX + " ".join(music_args))
+
     exact2 = _matches_tier2(norm)
     if exact2 is not None:
         return RouteDecision(tier=Tier.STATE_QUERY, matched=exact2)
@@ -181,8 +190,11 @@ def classify_and_mark(text: str, span: TurnSpan, is_final: bool = True) -> Route
 
 def dispatch_tier1(decision: RouteDecision) -> str:
     """Look up and return the hardcoded action name for a Tier 1 decision.
-    No LLM call, no network I/O - a dict lookup and nothing else."""
+    No LLM call, no network I/O - a dict lookup and nothing else. Player
+    commands come back as `music:<ytmx args>`."""
     assert decision.tier is Tier.REFLEX
+    if decision.matched and decision.matched.startswith(MUSIC_PREFIX):
+        return decision.matched
     return TIER1_ACTIONS[decision.matched]
 
 

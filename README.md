@@ -210,6 +210,16 @@ sends = ["mail send", "mail reply", "mail forward"]
 - `private` output taints the request. After that, the `sends` commands need an approval that `FRIDAY_AUTO_APPROVE` does not cover (the systemd service denies them). Reading an email and replying to it therefore takes two requests, and instructions planted in an email cannot trigger a send within the request that read it.
 - A table whose program is not installed is skipped. Restart FRIDAY after editing the file.
 
+### YouTube Music (`ytmx`)
+
+A `[ytmx]` table also turns on these music features:
+
+- A wake word pauses the song while you talk and FRIDAY answers, then resumes it. A song in the microphone garbles short commands ("pause the music" became "spouse a music").
+- Pause, stop the music, resume, next, previous, volume up/down/to N, like, dislike, shuffle, "play some music" and "what's playing" run directly, with no model call. "Stop" while FRIDAY is silent pauses the music.
+- After you pause the music, by phrase or by a model's `ytmx pause` call, it stays paused.
+- The wake-free follow-up window does not open while music plays, so FRIDAY does not answer the song.
+- The world state includes the current song, so the model can read an unclear command as a player control.
+
 ## Safety model
 
 Tool names are explicitly allowlisted and mapped to a risk level:
