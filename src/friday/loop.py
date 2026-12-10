@@ -992,10 +992,10 @@ def build_live(*, speak: bool = True) -> VoiceLoop:
     else:
         raise SystemExit(f"error: unsupported FRIDAY_TTS_BACKEND: {tts_backend}")
 
-    from friday.memory import Memory
+    from friday import memory as memory_mod
     from friday.session_memory import SessionMemory
 
-    memory = Memory()
+    memory = memory_mod.store()
     session_memory = SessionMemory()
     assembler = brain.ContextAssembler(memory=memory)
 

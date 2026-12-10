@@ -21,6 +21,15 @@ exfil sinks: once a turn has read mail or messages, `thd mail send` needs an
 explicit approval that FRIDAY_AUTO_APPROVE does not cover, while `thd mail
 read` still runs. Text planted in an email therefore cannot make FRIDAY
 forward it somewhere within the same request.
+
+Two more sources of tools, both so a request never has to name a CLI:
+
+- `clis.generated.toml` -- every executable the scan found that the hand
+  written file does not curate (`python -m friday.scripts.scan_clis`). Hand
+  entries win, so a curated `about`, risk or deny list is never overwritten.
+- `hints(utterance)` -- registry entries whose words match the request, put
+  into the prompt by `brain.ContextAssembler`. `cli_search` and `cli_help`
+  cover what the hints miss, without the user naming anything.
 """
 
 from __future__ import annotations
@@ -30,6 +39,7 @@ import contextlib
 import os
 import re
 import shutil
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,9 +88,7 @@ def _search_path() -> str:
     return os.pathsep.join([*parts, os.environ.get("PATH", "")])
 
 
-def load(path: Path = CONFIG_PATH) -> list[Cli]:
-    """Parse the config. A missing file means no CLI tools; a malformed entry
-    or a program that is not installed is skipped, never fatal at startup."""
+def _parse(path: Path) -> list[Cli]:
     try:
         data = tomllib.loads(path.read_text())
     except FileNotFoundError:
@@ -109,6 +117,195 @@ def load(path: Path = CONFIG_PATH) -> list[Cli]:
             timeout=float(entry.get("timeout", DEFAULT_TIMEOUT)),
         ))
     return clis
+
+
+def load(path: Path = CONFIG_PATH) -> list[Cli]:
+    """Parse the config. A missing file means no CLI tools; a malformed entry
+    or a program that is not installed is skipped, never fatal at startup.
+
+    `clis.generated.toml` (written by `friday.scripts.scan_clis`) is read
+    after the hand-written file and only adds names it does not already
+    define, so curation always wins over the scan.
+    """
+    clis = _parse(path)
+    seen = {c.name for c in clis}
+    clis.extend(c for c in _parse(_generated_path(path)) if c.name not in seen)
+    return clis
+
+
+def _generated_path(path: Path) -> Path:
+    return path.with_name(path.stem + ".generated.toml")
+
+
+# --- discovery --------------------------------------------------------------
+
+# Words that appear in nearly every `about` line and would match everything.
+_STOPWORDS = frozenset("""
+the and for with from this that your you are was were its into out not can will
+tool command list show print run open read write file files name names about
+status help usage option options argument arguments default value values
+""".split())
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+MAX_HINTS = 6
+HINT_CHARS = 220
+MAX_HELP_CHARS = 2500
+
+# Words a request uses for a tool that its own `--help` never prints. A scan
+# can only learn what a program says about itself; "how much disk is free on
+# the other box" says disk, not `fleet`. Keyed by CLI name, matched as
+# vocabulary in `hints` and `search`.
+TRIGGERS: dict[str, tuple[str, ...]] = {
+    "fleet": ("disk", "space", "cpu", "ram", "memory", "uptime", "reboot", "ssh",
+              "remote", "host", "gpu", "machine", "server", "process", "screenshot"),
+    "docshare": ("share", "upload", "link", "file", "publish", "send"),
+    "dejavu": ("past", "earlier", "remember", "transcript", "session", "decided",
+               "decide", "history", "previous"),
+    "inboxkit": ("mail", "inbox", "email", "unread", "gmail"),
+    "thd": ("mail", "university", "ilearn", "deadline", "grades"),
+    "li": ("linkedin", "recruiter", "post", "connections", "invites"),
+    "ytmx": ("music", "song", "play", "album", "playlist", "volume"),
+    "meetscribe": ("record", "call", "meeting", "notes", "transcribe"),
+    "nebula": ("agent", "codex", "shell", "background", "daemon"),
+    "ruddr": ("agent", "delegate", "steer", "codex", "claude"),
+    "gm": ("issue", "github", "queue", "bugs"),
+    "graveyard": ("issue", "github", "queue", "bugs"),
+    "qb": ("torrent", "download", "magnet"),
+    "ev": ("disk", "find", "file", "size", "usage"),
+    "docshare": ("share", "upload", "link", "file"),
+    "papercuts": ("friction", "papercut", "complain"),
+    "herdr": ("terminal", "workspace", "tabs", "diff", "review"),
+    "kaggle": ("kaggle", "dataset", "competition", "notebook"),
+    "pipeline": ("application", "apply", "job", "queue"),
+    "jp": ("application", "job", "pipeline"),
+    "claude": ("agent", "code", "delegate", "claude"),
+    "codex": ("agent", "code", "delegate", "codex"),
+    "omp": ("agent", "code", "delegate", "omp"),
+    "staticcheck": ("lint", "go", "check"),
+    "nyx-feed": ("transcript", "feed", "agent"),
+}
+
+_HINT_CACHE: tuple[float, list[Cli]] | None = None
+HINT_CACHE_SECONDS = 60.0
+
+
+def _registry() -> list[Cli]:
+    global _HINT_CACHE
+    now = time.monotonic()
+    if _HINT_CACHE is None or now - _HINT_CACHE[0] > HINT_CACHE_SECONDS:
+        _HINT_CACHE = (now, load(CONFIG_PATH))
+    return _HINT_CACHE[1]
+
+
+def _tokens(text: str) -> set[str]:
+    return {t for t in _TOKEN_RE.findall(text.lower()) if len(t) > 2 and t not in _STOPWORDS}
+
+
+def hints(text: str, *, limit: int = MAX_HINTS) -> str:
+    """Registry entries whose name or `about` shares vocabulary with `text`.
+
+    Cheap and deterministic on purpose: it runs on the same background task as
+    the world-state snapshot, and its only job is to put the right tool names in
+    front of the model so the user never has to name a CLI. Scoring is
+    name-token hits (weight 3), trigger words (weight 2) over shared `about`
+    words (weight 1).
+    """
+    query = _tokens(text)
+    if not query:
+        return ""
+    trigger_hits: dict[str, int] = {}
+    for name, words in TRIGGERS.items():
+        hit = len(query & set(words))
+        if hit:
+            trigger_hits[name] = hit
+    scored = []
+    for cli in _registry():
+        about = _tokens(cli.about)
+        name_hits = len(query & _tokens(cli.name.replace("-", " ")))
+        score = 3 * name_hits + 2 * trigger_hits.get(cli.name, 0) + len(query & about)
+        if score:
+            scored.append((score, len(about), cli))
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], item[1], item[2].name))
+    lines = []
+    budget = HINT_CHARS
+    for _score, _len, cli in scored[:limit]:
+        summary = " ".join(cli.about.split(";")[0].split()) if cli.about else cli.name
+        line = f"- {cli.tool_name}: {summary[:80]}"
+        if len(line) + 1 > budget:
+            break
+        lines.append(line)
+        budget -= len(line) + 1
+    return "\n".join(lines)
+
+
+SEARCH_SPEC = {
+    "name": "cli_search",
+    "description": (
+        "Search the user's CLI registry by words from the task, when no "
+        "`cli_*` tool obviously fits or you are unsure one exists. Returns tool "
+        "names, risk tiers and one-line descriptions; then read usage with "
+        "`cli_help` or call the tool."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "What the task needs, in plain words."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 15},
+        },
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+}
+
+HELP_SPEC = {
+    "name": "cli_help",
+    "description": (
+        "Print a registered CLI's own `--help` output, to learn its subcommands "
+        "and flags before calling it. Pass a tool name without the `cli_` prefix."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+        "additionalProperties": False,
+    },
+}
+
+
+async def search(query: str, limit: object = 8) -> str:
+    """READ_ONLY. Registry lookup by free words."""
+    count = max(1, min(15, int(limit or 8)))
+    words = _tokens(str(query))
+    rows = []
+    for cli in load(CONFIG_PATH):
+        hay = (
+            _tokens(cli.name.replace("-", " "))
+            | _tokens(cli.about)
+            | set(TRIGGERS.get(cli.name, ()))
+        )
+        score = len(words & hay)
+        if score:
+            rows.append((score, cli))
+    if not rows:
+        return "[no CLI matches; list what is installed with `command -v`]"
+    rows.sort(key=lambda item: (-item[0], item[1].name))
+    return "\n".join(
+        f"{cli.tool_name}  ({cli.risk.value})  "
+        f"{(cli.about.splitlines()[0] if cli.about else cli.name)[:120]}"
+        for _score, cli in rows[:count]
+    )
+
+
+async def help(name: str) -> str:  # noqa: A002 - tool arg name
+    """READ_ONLY. A CLI's own `--help`, clipped."""
+    wanted = str(name).strip()
+    cli = next((c for c in load(CONFIG_PATH) if c.name == wanted or c.tool_name == wanted), None)
+    if cli is None:
+        return f"[no CLI named {wanted!r}; try cli_search]"
+    text = await run(cli, ["--help"])
+    return text[:MAX_HELP_CHARS]
 
 
 def spec(cli: Cli) -> dict:

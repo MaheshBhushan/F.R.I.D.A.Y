@@ -309,3 +309,66 @@ def test_fts5_available_on_this_python():
     conn = s.connect(":memory:")
     conn.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
     conn.close()
+
+
+# --- 7. facts: recalled without a text match, budgeted, retirable ----------
+
+
+@sync
+async def test_fact_is_recalled_even_when_the_words_never_match(tmp_path):
+    mem = Memory(tmp_path / "memory.db")
+    mem.record("Prefers answers about the FinanRAG repo in German", kind="semantic",
+               project="FinanRAG", importance=0.9)
+    mem.record("unrelated chatter about the weather", kind="episodic")
+
+    result = await mem.retrieve("what is the deadline")
+    assert "[fact:" in result
+    assert "in German" in result
+
+    facts_only = await mem.retrieve("zzz_no_match_zzz")
+    assert "in German" in facts_only, "a fact must not need a text match"
+    mem.close()
+
+
+@sync
+async def test_facts_are_budgeted_and_leave_room_for_episodes(tmp_path):
+    mem = Memory(tmp_path / "memory.db")
+    for i in range(10):
+        mem.record(f"fact number {i} " + "x" * 300, kind="semantic", importance=0.5 - i / 100)
+    mem.record("episodic needle about the parser", kind="episodic")
+
+    result = await mem.retrieve("needle parser")
+    assert len(result) <= MAX_RETRIEVE_CHARS
+    assert result.count("[fact:") <= 6
+    assert "needle" in result
+    mem.close()
+
+
+def test_identical_record_within_the_window_is_one_row(tmp_path):
+    mem = Memory(tmp_path / "memory.db")
+    first = mem.record("same text", kind="episodic")
+    second = mem.record("same text", kind="episodic")
+    assert first == second
+    count = mem._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    assert count == 1
+    mem.close()
+
+
+@sync
+async def test_forget_drops_a_row_and_can_leave_a_correction(tmp_path):
+    mem = Memory(tmp_path / "memory.db")
+    stale = mem.record("Uses Python 3.9", kind="semantic", importance=0.8)
+    mem.record("The project is at HEAD", kind="episodic")
+
+    assert stale in {r["id"] for r in mem.facts()}
+    mem.forget(stale)
+    assert stale not in {r["id"] for r in mem.facts()}
+
+    other = mem.record("Uses Python 3.13", kind="semantic", importance=0.8)
+    replacement = mem.forget(other, "Uses Python 3.13 everywhere")
+    assert replacement != other
+    texts = [r["text"] for r in mem.facts()]
+    assert "Uses Python 3.13 everywhere" in texts
+    assert "Uses Python 3.13" not in texts
+    assert mem.forget(999) is None
+    mem.close()

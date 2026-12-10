@@ -1,0 +1,15 @@
+# Daily memory consolidation. `Persistent=true` runs a missed night once the
+# machine is back, which is the common case on a laptop. TEMPLATE: `friday
+# install` fills @ROOT@.
+
+[Unit]
+Description=FRIDAY memory consolidation (daily)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=600
+Persistent=true
+Unit=friday-consolidate.service
+
+[Install]
+WantedBy=timers.target

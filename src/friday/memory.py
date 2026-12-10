@@ -21,6 +21,7 @@ Satisfies `friday.brain.MemoryRetriever`: `async def retrieve(query) -> str`.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
@@ -35,6 +36,41 @@ DEFAULT_DB_PATH = FRIDAY_HOME / "memory.db"
 MAX_RETRIEVE_CHARS = 800 * 4
 
 KINDS = ("working", "episodic", "semantic", "procedural")
+
+# Kinds recalled on every turn regardless of wording: what the user asked to be
+# remembered, and what consolidation distilled. Episodic rows only surface on a
+# text match.
+FACT_KINDS = ("semantic", "procedural")
+MAX_FACTS = 6
+MAX_EPISODIC = 5
+# Share of the payload the stable facts may take before the episodic slice.
+FACT_BUDGET_SHARE = 0.35
+# The same text recorded twice within this window is one event (a turn can
+# reach `record` both from the loop and from a `remember` call).
+DEDUPE_SECONDS = 60.0
+
+_STORE: "Memory | None" = None
+
+
+def store() -> "Memory":
+    """Process-wide store on `$FRIDAY_MEMORY_DB` (default `DEFAULT_DB_PATH`).
+
+    The tools and the loop must share one connection: a second
+    `sqlite3.connect` on the same file would serialise against this one's
+    writes and break the dedupe window.
+    """
+    global _STORE
+    if _STORE is None:
+        _STORE = Memory(Path(os.environ.get("FRIDAY_MEMORY_DB", DEFAULT_DB_PATH)))
+    return _STORE
+
+
+def reset_store() -> None:
+    """Drop the singleton (tests, and a path switch at runtime)."""
+    global _STORE
+    if _STORE is not None:
+        _STORE.close()
+    _STORE = None
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
@@ -130,6 +166,13 @@ class Memory:
         if kind not in KINDS:
             raise ValueError(f"unknown kind {kind!r}, expected one of {KINDS}")
         ts = time.time() if created_at is None else created_at
+        existing = self._conn.execute(
+            "SELECT id FROM memories WHERE kind = ? AND project = ? AND text = ? "
+            "AND superseded_by IS NULL AND created_at >= ? ORDER BY id DESC LIMIT 1",
+            (kind, project, text, ts - DEDUPE_SECONDS),
+        ).fetchone()
+        if existing is not None:
+            return existing["id"]
         cur = self._conn.execute(
             "INSERT INTO memories (kind, project, text, importance, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -159,6 +202,25 @@ class Memory:
         self._conn.executemany(
             "UPDATE memories SET superseded_by = ? WHERE id = ?",
             [(summary_id, rid) for rid in raw_ids],
+        )
+        self._conn.commit()
+        return summary_id
+
+    def forget(self, row_id: int, note: str | None = None) -> int | None:
+        """Retire one row. With `note`, the row is superseded by that note (the
+        correction keeps the history); without, it is superseded by itself and
+        simply drops out of retrieval. Returns None if the id is unknown."""
+        row = self._conn.execute(
+            "SELECT id FROM memories WHERE id = ? AND superseded_by IS NULL", (row_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        if note:
+            summary_id = self.record(note, kind="semantic", importance=0.5)
+        else:
+            summary_id = row_id
+        self._conn.execute(
+            "UPDATE memories SET superseded_by = ? WHERE id = ?", (summary_id, row_id)
         )
         self._conn.commit()
         return summary_id
@@ -204,23 +266,54 @@ class Memory:
         params.append(limit)
         return self._conn.execute(sql, params).fetchall()
 
+    def facts(self, *, limit: int = MAX_FACTS) -> list[sqlite3.Row]:
+        """Stable rows: what the user told FRIDAY to remember, and what
+        consolidation distilled. Highest importance first, then newest."""
+        marks = ",".join("?" * len(FACT_KINDS))
+        return self._conn.execute(
+            f"SELECT * FROM memories WHERE superseded_by IS NULL AND kind IN ({marks}) "
+            "ORDER BY importance DESC, created_at DESC LIMIT ?",
+            (*FACT_KINDS, limit),
+        ).fetchall()
+
+    @staticmethod
+    def _line(row: sqlite3.Row, label: str, allowance: int) -> str | None:
+        """One retrieval line, clipped to `allowance`. None when nothing fits."""
+        if allowance <= 1:
+            return None
+        line = f"[{label}{row['project'] or 'general'}] {row['text']}"
+        return line if len(line) <= allowance else line[: allowance - 1]
+
     async def retrieve(self, query: str) -> str:
-        """`MemoryRetriever` seam: top relevance-ranked rows for `query`,
-        capped so it can never dump memory into the prompt. Runs on the
-        stdlib sqlite3 connection, which is synchronous but fast enough
-        (see tests) not to need a thread hop for this row count."""
-        rows = self.search(query, limit=5)
-        if not rows:
-            return ""
-        lines = []
+        """`MemoryRetriever` seam: stable facts first, then the relevance
+        slice, capped so memory can never dump itself into the prompt. Runs on
+        the stdlib sqlite3 connection, which is synchronous but fast enough
+        (see tests) not to need a thread hop for this row count.
+
+        Facts are recalled even when the query's wording does not match them --
+        a remembered preference or decision is worth nothing if it only
+        surfaces when the same words come back. Episodic rows fill the rest of
+        the budget on a text match only.
+        """
         budget = MAX_RETRIEVE_CHARS
-        for row in rows:
-            line = f"[{row['project'] or 'general'}] {row['text']}"
-            if len(line) + 1 > budget:
-                remaining = budget - 1
-                if remaining <= 0:
-                    break
-                lines.append(line[:remaining])
+        fact_allowance = int(MAX_RETRIEVE_CHARS * FACT_BUDGET_SHARE)
+        lines: list[str] = []
+        seen: set[int] = set()
+
+        for row in self.facts():
+            line = self._line(row, "fact: ", fact_allowance)
+            if line is None:
+                break
+            lines.append(line)
+            seen.add(row["id"])
+            fact_allowance -= len(line) + 1
+            budget -= len(line) + 1
+
+        for row in self.search(query, limit=MAX_EPISODIC):
+            if row["id"] in seen:
+                continue
+            line = self._line(row, "", budget)
+            if line is None:
                 break
             lines.append(line)
             budget -= len(line) + 1

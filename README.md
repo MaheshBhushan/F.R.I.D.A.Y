@@ -21,9 +21,9 @@ The key design choice is a three-tier router. Reflexes and machine-state queries
 - Local answers from Git, processes, ports, tmux, battery, disk, and memory state, matched on paraphrases ("battery level?", "is postgres up") without an LLM
 - Pre-rendered acknowledgements while reasoning is in progress
 - Barge-in by saying the wake word during playback
-- SQLite FTS5 long-term memory with bounded prompt retrieval
+- SQLite FTS5 long-term memory: pinned facts recalled every turn, bounded prompt retrieval, nightly consolidation
 - Gated local tools, screen capture for "what am I looking at" turns, and optional Exa web search
-- Your own command-line tools as voice tools (YouTube Music, mail, LinkedIn, …), configured in `~/.friday/clis.toml`
+- Your own command-line tools as voice tools (YouTube Music, mail, LinkedIn, …), configured in `~/.friday/clis.toml` and scanned from your bin directories, routed by task words instead of tool names
 - Optional [async MCP forecast queries](docs/mcp.md) with validated numerical summaries
 - Optional read-only Outlook calendar and inbox questions through Microsoft Graph, answered by voice
 - Microphone arbitration that yields to calls, meetings, and recording apps
@@ -210,6 +210,45 @@ sends = ["mail send", "mail reply", "mail forward"]
 - `private` output taints the request. After that, the `sends` commands need an approval that `FRIDAY_AUTO_APPROVE` does not cover (the systemd service denies them). Reading an email and replying to it therefore takes two requests, and instructions planted in an email cannot trigger a send within the request that read it.
 - A table whose program is not installed is skipped. Restart FRIDAY after editing the file.
 
+### The rest of your tools
+
+`.venv/bin/python -m friday.scripts.scan_clis` writes
+`~/.friday/clis.generated.toml`: every executable in `~/.local/bin`,
+`~/.bun/bin`, `~/.cargo/bin`, `~/bin` and `/usr/local/bin`, with the first
+useful lines of its own `--help`. Hand-written tables in `clis.toml` win, so
+curation is never overwritten; add a table there to correct a generated entry.
+
+You do not have to say a tool's name. Three things route on their own:
+
+- Every registry entry is a tool, described the way it describes itself, so the
+  model picks by task.
+- `hints()` runs on the interim transcript and puts the tools whose words match
+  the request into `<likely_tools>`. `TRIGGERS` in `src/friday/tools/clis.py`
+  adds the words a request uses but a `--help` never prints ("disk", "mail",
+  "share") to the match.
+- `cli_search` looks a tool up by task words, and `cli_help` prints its usage,
+  so an unplanned tool is still reachable mid-request.
+
+Generated entries default to `machine_modifying`; a wrong `read_only` runs
+something unattended, a wrong `machine_modifying` only asks.
+
+## Memory
+
+`src/friday/memory.py` is SQLite with FTS5. Three tools let the model use it
+deliberately: `remember` (one durable fact, self-contained, kind `semantic` or
+`procedural`), `recall` (search beyond what was retrieved) and `forget`
+(supersede a stale row, optionally with the correction).
+
+Retrieval splits its payload: the highest-importance facts are recalled on
+every turn regardless of wording, and episodic rows fill what is left on a text
+match. The payload is capped at 800 tokens.
+
+`~/.friday/memory.db` grows, so `friday install` also installs
+`friday-consolidate.timer`, which nightly folds a settled project's episodic
+rows into one `semantic` summary and marks the raw rows superseded (kept, not
+deleted, and no longer retrieved). Run it by hand with
+`.venv/bin/python -m friday.scripts.consolidate_memory --dry-run`.
+
 ### YouTube Music (`ytmx`)
 
 A `[ytmx]` table also turns on these music features:
@@ -284,6 +323,7 @@ deploy/          systemd user-service template
 | `FRIDAY_KOKORO_DIR` | Kokoro model directory | `~/.friday/kokoro` |
 | `FRIDAY_READ_ROOTS` | Extra colon-separated directories `read_file` may read (e.g. project checkouts). Built-in roots are `~/Documents`, `~/Downloads`, `~/Desktop`, `~/notes`, `~/projects`, `~/code`, `~/src`, `~/workspace`, `/var/log`, `/proc`, `/sys`, `/tmp`; hidden files and dot-directories are always refused. After a turn reads a file, `web_search` and `screenshot` need approval that `FRIDAY_AUTO_APPROVE` does not cover. `open_app` launches only programs with a visible, non-terminal `.desktop` entry | unset |
 | `FRIDAY_CLIS` | Your CLI tool config | `~/.friday/clis.toml` |
+| `FRIDAY_MEMORY_DB` | Long-term memory SQLite file | `~/.friday/memory.db` |
 | `FRIDAY_SCREENSHOT` | Allow the `screenshot` tool to send the display to the reasoning model for "what am I looking at" turns (`1`/`0`) | `1` |
 | `FRIDAY_VAD_PAUSE_MS` | Local silence before entering possible-end state | `400` |
 | `FRIDAY_ENDPOINT_FAST_MS` | Total silence fallback for short complete commands | `650` |

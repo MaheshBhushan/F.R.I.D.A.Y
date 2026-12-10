@@ -1,0 +1,16 @@
+# Folds settled episodic memory into one summary per project. TEMPLATE: `friday
+# install` fills @ROOT@; do not cp by hand. See
+# src/friday/scripts/consolidate_memory.py for why this exists.
+
+[Unit]
+Description=FRIDAY memory consolidation
+Documentation=file:@ROOT_URI@/src/friday/scripts/consolidate_memory.py
+RequiresMountsFor="@ROOT@"
+
+[Service]
+Type=oneshot
+WorkingDirectory=@ROOT@
+Environment=PYTHONUNBUFFERED=1
+ExecStart="@ROOT@/.venv/bin/python" -m friday.scripts.consolidate_memory
+NoNewPrivileges=yes
+PrivateTmp=yes

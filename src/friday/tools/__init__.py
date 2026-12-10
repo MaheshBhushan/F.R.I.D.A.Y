@@ -30,6 +30,7 @@ from friday.tools import screenshot as _screenshot
 from friday.tools.websearch import web_search
 from friday.tools.forecast import SPEC as FORECAST_SPEC, query_forecast
 from friday.tools import outlook as _outlook
+from friday.tools import memory_tools as _memory_tools
 from friday.tools import clis as _clis
 
 # Tools whose results carry local file content into the conversation, and
@@ -262,6 +263,9 @@ TOOLS: dict[str, Callable[..., Awaitable[str]]] = {
     "query_forecast": query_forecast,
     "read_outlook_calendar": _outlook.read_outlook_calendar,
     "read_outlook_mail": _outlook.read_outlook_mail,
+    "remember": _memory_tools.remember,
+    "recall": _memory_tools.recall,
+    "forget": _memory_tools.forget,
 }
 
 # Order is load-bearing: `tools` is rendered before `system` and sits inside
@@ -410,6 +414,9 @@ TOOL_SPECS: list[dict] = [
     FORECAST_SPEC,
     _outlook.CALENDAR_SPEC,
     _outlook.MAIL_SPEC,
+    _memory_tools.REMEMBER_SPEC,
+    _memory_tools.RECALL_SPEC,
+    _memory_tools.FORGET_SPEC,
 ]
 
 # The user's own CLIs ($FRIDAY_HOME/clis.toml), appended after the built-ins
@@ -422,6 +429,11 @@ for _cli in USER_CLIS:
     TOOLS[_cli.tool_name] = _clis.tool_fn(_cli)
     TOOL_SPECS.append(_clis.spec(_cli))
     RISK[_cli.tool_name] = _cli.risk
+
+# Discovery last: these names are stable, the entries above are not.
+TOOLS["cli_search"] = _clis.search
+TOOLS["cli_help"] = _clis.help
+TOOL_SPECS.extend((_clis.SEARCH_SPEC, _clis.HELP_SPEC))
 TAINT_SOURCES = TAINT_SOURCES | {c.tool_name for c in USER_CLIS if c.private}
 
 

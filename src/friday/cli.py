@@ -621,6 +621,10 @@ def _run_ok(cmd: list[str]) -> str | None:
 
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
 
+# Installed alongside the service by `friday install`; the timer enables itself.
+CONSOLIDATE_UNITS = ("friday-consolidate.service", "friday-consolidate.timer")
+TIMER_NAME = "friday-consolidate.timer"
+
 
 def render_unit(template: str, root: Path) -> str:
     """Fill the unit template's `@ROOT@` / `@ROOT_URI@` placeholders.
@@ -660,8 +664,19 @@ def cmd_install(args: argparse.Namespace) -> int:
     target.write_text(render_unit(source.read_text(), root))
     print(f"{_mark(True)} installed {target}")
 
+    # The daily memory-consolidation timer ships with the service: retrieval
+    # keeps five episodic rows, so without the fold the store grows past what
+    # any text match can reach.
+    for name in CONSOLIDATE_UNITS:
+        template = root / "deploy" / name
+        if not template.exists():
+            continue
+        (UNIT_DIR / name).write_text(render_unit(template.read_text(), root))
+        print(f"{_mark(True)} installed {UNIT_DIR / name}")
+
     if subprocess.call(["systemctl", "--user", "daemon-reload"]) != 0:
         return 1
+    subprocess.call(["systemctl", "--user", "enable", "--now", TIMER_NAME])
     if args.now:
         # enable --now both starts it and makes it survive a reboot. Doing one
         # without the other is the classic "it worked until I rebooted".
@@ -677,10 +692,16 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
     subprocess.call(["systemctl", "--user", "disable", "--now", daemon.UNIT_NAME])
+    subprocess.call(["systemctl", "--user", "disable", "--now", TIMER_NAME])
     target = UNIT_DIR / daemon.UNIT_NAME
     if target.exists():
         target.unlink()
         print(f"{_mark(True)} removed {target}")
+    for name in CONSOLIDATE_UNITS:
+        path = UNIT_DIR / name
+        if path.exists():
+            path.unlink()
+            print(f"{_mark(True)} removed {path}")
     subprocess.call(["systemctl", "--user", "daemon-reload"])
     return 0
 

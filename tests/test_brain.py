@@ -374,6 +374,32 @@ async def test_injected_memory_lands_after_world_state():
 
 
 @sync
+async def test_likely_tools_land_after_world_state_and_stay_out_of_the_prefix():
+    class StubMemory:
+        async def retrieve(self, query: str) -> str:
+            return ""
+
+    assembler = ContextAssembler(
+        memory=StubMemory(),
+        snapshot_fn=lambda: FAKE_SNAP,
+        hint_fn=lambda q: "- cli_fleet: remote commands",
+    )
+    context = await assembler.get("how much disk is free on ampere")
+    request = build_request("q", context=context)
+    volatile = request["messages"][-1]["content"][0]["text"]
+    assert volatile.index(WORLD_STATE_OPEN) < volatile.index("<likely_tools>")
+    assert "cli_fleet" in volatile
+    assert "cli_fleet" not in request["system"][0]["text"]
+
+
+@sync
+async def test_no_hints_means_no_block():
+    assembler = ContextAssembler(snapshot_fn=lambda: FAKE_SNAP, hint_fn=lambda q: "")
+    context = await assembler.get("q")
+    assert "<likely_tools>" not in build_request("q", context=context)["messages"][-1]["content"][0]["text"]
+
+
+@sync
 async def test_complete_assembles_context_itself_when_none_is_supplied():
     assembler = ContextAssembler(snapshot_fn=lambda: FAKE_SNAP)
     transport = FakeLLMTransport([ScriptedTurn(tokens=("hi",))])

@@ -90,3 +90,51 @@ def test_only_sending_commands_escalate_after_private_content(fake_cli, monkeypa
     send = asyncio.run(call(["mail", "send", "--to", "x@example.com"]))
     assert send.is_error and "DENIED" in send.content
     assert seen == [(["mail", "send", "--to", "x@example.com"], True)]
+
+
+# --- generated registry, discovery and routing hints ----------------------
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch):
+    """A curated file plus a generated one, wired as the module's config."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("curatedtool", "scannedtool", "sharetool"):
+        program = bindir / name
+        program.write_text("#!/bin/sh\necho usage\n")
+        program.chmod(0o755)
+    monkeypatch.setattr(clis, "_EXTRA_PATH", (bindir,))
+    monkeypatch.setattr(clis, "CONFIG_PATH", tmp_path / "clis.toml")
+    monkeypatch.setattr(clis, "_HINT_CACHE", None)
+    (tmp_path / "clis.toml").write_text(
+        '[curatedtool]\nabout = "curated copy"\nrisk = "read_only"\n'
+        '[scannedtool]\nabout = "hand written train timetable lookups"\nrisk = "read_only"\n'
+    )
+    (tmp_path / "clis.generated.toml").write_text(
+        '[scannedtool]\nabout = "generated copy that must lose"\nrisk = "machine_modifying"\n'
+        '[sharetool]\nabout = "upload a file and get a share link"\nrisk = "machine_modifying"\n'
+    )
+    return bindir
+
+
+def test_generated_entries_are_added_but_never_override_curation(registry):
+    loaded = {c.name: c for c in clis.load(clis.CONFIG_PATH)}
+    assert set(loaded) == {"curatedtool", "scannedtool", "sharetool"}
+    assert loaded["scannedtool"].about.startswith("hand written")
+    assert loaded["scannedtool"].risk == Risk.READ_ONLY
+
+
+def test_hints_name_the_tool_from_the_wording_not_the_name(registry):
+    # "share" + "file" appear only in sharetool's about line.
+    hint = clis.hints("can you share that file with the other agent")
+    assert "cli_sharetool" in hint
+    assert "cli_curatedtool" not in hint
+    assert clis.hints("") == ""
+
+
+def test_search_finds_by_description_and_help_names_the_miss(registry):
+    found = asyncio.run(clis.search("share link"))
+    assert found.startswith("cli_sharetool")
+    assert "machine_modifying" in found
+    assert "try cli_search" in asyncio.run(clis.help("nosuchtool"))
