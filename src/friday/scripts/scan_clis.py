@@ -16,9 +16,11 @@ Risk defaults to `machine_modifying` unless the name is in READ_ONLY: a wrong
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -115,16 +117,25 @@ def _describe(program: Path) -> str:
     lines are dropped, subcommand lines are kept.
     """
     env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "80"}
+    # Own session, killed as a group on timeout: some programs daemonise on
+    # `--help` (healthd leaves a bash wrapper running with ppid 1) and would
+    # otherwise sit there for the rest of the login session.
     try:
-        done = subprocess.run(
+        proc = subprocess.Popen(
             [str(program), "--help"],
-            capture_output=True, text=True, errors="replace", timeout=HELP_TIMEOUT,
-            env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+            env=env, stdin=subprocess.DEVNULL, start_new_session=True,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         return ""
+    try:
+        out, err = proc.communicate(timeout=HELP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        out, err = proc.communicate()
     kept: list[str] = []
-    for raw in (done.stdout or "").splitlines() + (done.stderr or "").splitlines():
+    for raw in (out or "").splitlines() + (err or "").splitlines():
         line = " ".join(_clean(raw).split())
         if (
             len(line) < MIN_ABOUT
