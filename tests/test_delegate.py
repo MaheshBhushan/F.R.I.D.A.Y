@@ -30,6 +30,7 @@ def projects(tmp_path, monkeypatch):
     monkeypatch.delenv(delegate.DISABLE_ENV, raising=False)
     monkeypatch.delenv("FRIDAY_DELEGATE_AGENT", raising=False)
     monkeypatch.setattr(delegate, "_LAST_CWD", "")
+    monkeypatch.setattr(delegate, "_PROJECTS", None)
     return root
 
 
@@ -50,10 +51,32 @@ def test_a_work_verb_without_a_known_project_stays_with_the_model():
     assert delegate.plan("refactor the retry loop") is None
 
 
-def test_a_named_agent_needs_no_work_verb():
-    plan = delegate.plan("hand the parser over to omp in beta")
+def test_a_delegate_phrase_needs_no_work_verb_and_picks_the_named_agent():
+    plan = delegate.plan("hand this off to omp in beta")
     assert plan is not None
     assert plan.agent == "omp"
+    assert plan.reason.startswith("explicit:")
+
+
+@pytest.mark.parametrize("question", [
+    "did we fix the retry loop in alpha",
+    "what is the port for the alpha dashboard",
+    "what is the status of the alpha build",
+    "how much does claude cost per month",
+    "check my claude limits for today",
+    "review my notes for the beta release",
+    "is the alpha build green yet",
+])
+def test_questions_and_agent_mentions_stay_with_the_model(question):
+    # Delegation starts an agent with approvals bypassed that commits: a
+    # question routed there is a write the user never asked for.
+    assert delegate.plan(question) is None
+
+
+def test_a_work_verb_must_lead_but_politeness_is_allowed():
+    assert delegate.plan("can you refactor the retry loop in alpha") is not None
+    assert delegate.plan("please build the csv export for beta") is not None
+    assert delegate.plan("the alpha tests need someone to fix them") is None
 
 
 def test_explicit_delegation_without_a_project_uses_the_last_checkout(projects):

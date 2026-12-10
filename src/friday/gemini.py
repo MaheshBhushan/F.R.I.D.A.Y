@@ -146,6 +146,10 @@ def to_openai(request: dict, *, model: str, reasoning_effort: str) -> dict:
             }
             for tool in request["tools"]
         ]
+        # Anthropic's {"type": "none"} is chat-completions' "none": answer
+        # in text with the tools still declared, so earlier calls stay valid.
+        if (request.get("tool_choice") or {}).get("type") == "none":
+            body["tool_choice"] = "none"
     return body
 
 

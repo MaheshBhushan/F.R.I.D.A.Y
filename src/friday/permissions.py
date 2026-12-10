@@ -60,14 +60,22 @@ RISK: dict[str, Risk] = {
     # previews are untrusted text, so read_outlook_mail is also a taint source.
     "read_outlook_calendar": Risk.READ_ONLY,
     "read_outlook_mail": Risk.READ_ONLY,
-    # Memory: writing is local and reversible (the row is superseded, not
-    # destroyed); reading is a plain local query. Neither leaves the machine.
+    # Memory: writing is local and reversible (the row is retired, not
+    # deleted); reading is a plain local query. None of it leaves the machine.
+    # `recall_history` only reads the wiki and session index, and is a taint
+    # source in `tools.TAINT_SOURCES`.
     "remember": Risk.SAFE_REVERSIBLE,
     "recall": Risk.READ_ONLY,
     "forget": Risk.SAFE_REVERSIBLE,
-    # Registry lookup and `<cli> --help`; neither changes anything.
+    "recall_history": Risk.READ_ONLY,
+    # Registry lookup; changes nothing.
     "cli_search": Risk.READ_ONLY,
-    "cli_help": Risk.READ_ONLY,
+    # Dispatchers for the user's CLIs. `tools.execute` resolves each to the
+    # real `cli_<name>` and authorizes that tier (`cli_help` too: many programs
+    # run instead of printing help). These only keep the every-spec-has-a-tier
+    # invariant, at the cautious end.
+    "cli_run": Risk.MACHINE_MODIFYING,
+    "cli_help": Risk.MACHINE_MODIFYING,
 }
 
 AUTO_EXECUTE = frozenset({Risk.READ_ONLY, Risk.SAFE_REVERSIBLE})

@@ -372,3 +372,47 @@ async def test_forget_drops_a_row_and_can_leave_a_correction(tmp_path):
     assert "Uses Python 3.13" not in texts
     assert mem.forget(999) is None
     mem.close()
+
+
+def test_folded_turns_leave_the_prompt_slice_but_stay_recallable(tmp_path):
+    mem = Memory(tmp_path / "memory.db")
+    raw = [mem.record(f"tuned the hnsw ef parameter run {i}", project="vektordb") for i in range(3)]
+    mem.consolidate(raw, "Tuned HNSW over three runs.", project="vektordb", importance=0.2)
+
+    assert mem.search("hnsw ef parameter") == [] or all(
+        r["id"] not in raw for r in mem.search("hnsw ef parameter")
+    )
+    history = {r["id"] for r in mem.search("hnsw ef parameter", history=True, limit=10)}
+    assert set(raw) <= history
+    mem.close()
+
+
+def test_forgotten_rows_stay_out_of_history_search_too(tmp_path):
+    mem = Memory(tmp_path / "memory.db")
+    secret = mem.record("the staging password lives in notes.txt", kind="semantic")
+    mem.forget(secret)
+    assert mem.search("staging password", history=True) == []
+    assert mem.forget(secret) is None  # already forgotten
+    mem.close()
+
+
+def test_consolidation_folds_only_settled_months_and_keeps_facts_first(tmp_path):
+    from friday.scripts import consolidate_memory as cm
+
+    mem = Memory(tmp_path / "memory.db")
+    now = time.time()
+    old = [
+        mem.record(f"old turn {i}", project="alpha", created_at=now - 45 * DAY + i)
+        for i in range(3)
+    ]
+    recent = mem.record("recent turn", project="alpha", created_at=now - 2 * DAY)
+    fact = mem.record("User prefers short answers", kind="semantic", importance=0.5)
+
+    done = cm.consolidate(mem, min_age_days=30, min_rows=3, dry_run=False)
+    assert [(project, folded) for project, _, folded in done] == [("alpha", 3)]
+
+    live = {r["id"] for r in mem.search("", limit=50)}
+    assert recent in live and not set(old) & live
+    # The month summary must not outrank a remembered fact in the per-turn slice.
+    assert mem.facts()[0]["id"] == fact
+    mem.close()

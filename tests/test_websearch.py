@@ -63,8 +63,11 @@ def test_risk_tier_is_read_only():
 
 
 def test_every_declared_tool_has_a_risk_tier():
-    # The project's own invariant: no tool exists in one table without the other.
-    assert set(TOOLS) == set(RISK)
+    from friday.tools.clis import DISPATCHERS
+
+    # The project's own invariant: no tool exists in one table without the
+    # other. Dispatchers are tiered but resolved to a CLI before they run.
+    assert set(TOOLS) | DISPATCHERS == set(RISK)
 
 
 # --- 2. works against the fake transport, output capped ---------------------

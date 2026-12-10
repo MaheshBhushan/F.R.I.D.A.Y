@@ -667,16 +667,17 @@ def cmd_install(args: argparse.Namespace) -> int:
     # The daily memory-consolidation timer ships with the service: retrieval
     # keeps five episodic rows, so without the fold the store grows past what
     # any text match can reach.
-    for name in CONSOLIDATE_UNITS:
-        template = root / "deploy" / name
-        if not template.exists():
-            continue
-        (UNIT_DIR / name).write_text(render_unit(template.read_text(), root))
-        print(f"{_mark(True)} installed {UNIT_DIR / name}")
+    templates = [root / "deploy" / name for name in CONSOLIDATE_UNITS]
+    timer = all(t.exists() for t in templates)
+    if timer:
+        for template in templates:
+            (UNIT_DIR / template.name).write_text(render_unit(template.read_text(), root))
+            print(f"{_mark(True)} installed {UNIT_DIR / template.name}")
 
     if subprocess.call(["systemctl", "--user", "daemon-reload"]) != 0:
         return 1
-    subprocess.call(["systemctl", "--user", "enable", "--now", TIMER_NAME])
+    if timer:
+        subprocess.call(["systemctl", "--user", "enable", "--now", TIMER_NAME])
     if args.now:
         # enable --now both starts it and makes it survive a reboot. Doing one
         # without the other is the classic "it worked until I rebooted".

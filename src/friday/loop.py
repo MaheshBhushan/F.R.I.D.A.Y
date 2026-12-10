@@ -50,7 +50,8 @@ from friday.audio import (
     MicState,
 )
 from friday.core import events
-from friday.core.spans import DEFAULT_SPANS_PATH, TurnSpan, start_turn
+from friday.core.spans import DEFAULT_SPANS_PATH, TurnSpan
+from friday.permissions import PermissionDenied, authorize
 from friday.router import Tier
 from friday.tiers import state_query
 from friday.voice import ack as ack_mod
@@ -64,6 +65,9 @@ ACK_REASONING = "checking"
 # Tier 1 actions that are answered entirely by playing an ack.
 _ACK_ONLY_ACTIONS = {"noop_ack": "yes", "pause_turn": "one_moment"}
 HARD_STOP_CANCEL_SECONDS = 0.5
+# How long a finished agent session's outcome waits for a quiet moment to be
+# spoken. Past it, the outcome is only in memory, which beats talking over her.
+ANNOUNCE_IDLE_WAIT_S = 600.0
 
 _PREEMPTED = "preempted: microphone taken by a higher priority app"
 
@@ -808,14 +812,28 @@ class VoiceLoop:
         self, delegation: delegate.Delegation, span: TurnSpan, turn: Turn
     ) -> bool:
         """Start the agent and say so. False means fall back to the model."""
+        # The same gate the model's own `delegate_coding_agent` call passes,
+        # so FRIDAY_AUTO_APPROVE=0 and the approval prompt cover this path too.
+        try:
+            await authorize(
+                "delegate_coding_agent",
+                {"agent": delegation.agent, "cwd": delegation.cwd, "task": delegation.task},
+                self._approve,
+            )
+        except PermissionDenied as exc:
+            events.emit("delegate", "not approved", why=str(exc))
+            return False
         ack_task = asyncio.create_task(self._play(ACK_REASONING, span))
         try:
             session = await asyncio.to_thread(delegate.spawn, delegation)
         except Exception as exc:  # noqa: BLE001 - any spawn failure falls back
             events.emit("delegate", "spawn failed", agent=delegation.agent,
                         cwd=delegation.cwd, error=f"{type(exc).__name__}: {exc}")
-            if not ack_task.done():
-                ack_task.cancel()
+            # Stop this ack before the model path plays its own; cancelling
+            # the task alone leaves the audio thread playing.
+            self._ack_cancel.set()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await ack_task
             return False
 
         label = Path(delegation.cwd).name
@@ -824,14 +842,14 @@ class VoiceLoop:
         turn.tier = Tier.REASONING.value
         events.emit("delegate", "spawned", agent=delegation.agent, session=session,
                     cwd=delegation.cwd, why=delegation.reason)
-        with contextlib.suppress(Exception):
-            if self._memory is not None:
-                self._memory.record(
-                    f"delegated to {delegation.agent} in {delegation.cwd}: {delegation.task}",
-                    kind="episodic",
-                    project=label,
-                    importance=0.6,
-                )
+        self._remember_delegation(
+            delegation, f"delegated to {delegation.agent}: {delegation.task}", 0.6
+        )
+        # Started before speaking, so the trust dialog is answered while the
+        # confirmation plays instead of after it.
+        task = asyncio.create_task(self._announce(session, delegation))
+        self._delegate_tasks.add(task)
+        task.add_done_callback(self._delegate_tasks.discard)
         try:
             await self._speak_stream(_one_token(line), span, turn, ack_task)
         finally:
@@ -839,35 +857,57 @@ class VoiceLoop:
                 ack_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await ack_task
-        task = asyncio.create_task(self._announce(session, delegation))
-        self._delegate_tasks.add(task)
-        task.add_done_callback(self._delegate_tasks.discard)
         return True
 
+    def _remember_delegation(
+        self, delegation: delegate.Delegation, text: str, importance: float
+    ) -> None:
+        if self._memory is None:
+            return
+        with contextlib.suppress(Exception):
+            self._memory.record(text, kind="episodic",
+                                project=Path(delegation.cwd).name, importance=importance)
+
     async def _announce(self, session: str, delegation: delegate.Delegation) -> None:
-        """Speak the outcome when the session settles, on its own span."""
-        result = await delegate.wait_settled(session)
+        """Say how a delegated session ended, in the next idle moment.
+
+        The outcome always lands in memory. It is spoken only from IDLE and
+        under the text lock, so it never talks over a turn, and the loop is
+        settled back to IDLE afterwards -- otherwise every later wake word
+        would be read as a hard-stop instead of a new turn.
+        """
+        try:
+            await asyncio.to_thread(delegate.clear_trust_prompt, session)
+            result = await delegate.wait_settled(session)
+        except Exception as exc:  # noqa: BLE001 - a background watch must not vanish
+            events.emit("delegate", "watch failed", session=session,
+                        error=f"{type(exc).__name__}: {exc}")
+            return
         line = delegate.summary(result)
-        with contextlib.suppress(Exception):
-            if self._memory is not None:
-                self._memory.record(
-                    f"{delegation.agent} session on {Path(delegation.cwd).name}: {line}",
-                    kind="episodic",
-                    project=Path(delegation.cwd).name,
-                    importance=0.7,
-                )
-        if self._speak_enabled and self.audio_state is not AudioTurnState.IDLE:
-            # Do not talk over the user; the answer is worth a second of slack.
-            for _ in range(40):
-                if self.audio_state is AudioTurnState.IDLE:
-                    break
-                await asyncio.sleep(0.5)
-        span = start_turn("delegate")
-        with contextlib.suppress(Exception):
-            turn = Turn(turn_id=span.turn_id)
-            await self._say_text(line, span, turn)
-        with contextlib.suppress(Exception):
-            span.write()
+        events.emit("delegate", "settled", session=session, status=result.get("status"))
+        self._remember_delegation(delegation, f"{delegation.agent} session: {line}", 0.7)
+        if not self._speak_enabled or not await self._wait_idle(ANNOUNCE_IDLE_WAIT_S):
+            return
+        async with self._text_lock:
+            if self.audio_state is not AudioTurnState.IDLE:
+                return
+            span = TurnSpan("delegate", path=self._spans_path)
+            self._set_audio_state(AudioTurnState.PROCESSING, turn=span.turn_id)
+            try:
+                await self._say_text(line, span, Turn(turn_id=span.turn_id))
+            except Exception as exc:  # noqa: BLE001
+                events.emit("delegate", "announce failed", error=repr(exc))
+            finally:
+                self._settle_idle(turn=span.turn_id)
+                span.write()
+
+    async def _wait_idle(self, limit: float) -> bool:
+        deadline = time.monotonic() + limit
+        while self.audio_state is not AudioTurnState.IDLE:
+            if time.monotonic() > deadline:
+                return False
+            await asyncio.sleep(0.5)
+        return True
 
     # -- audio out --------------------------------------------------------
 
@@ -943,10 +983,7 @@ class VoiceLoop:
             )
 
     async def _say_text(self, text: str, span: TurnSpan, turn: Turn) -> None:
-        async def _one() -> Any:
-            yield text
-
-        await self._speak_stream(_one(), span, turn, None)
+        await self._speak_stream(_one_token(text), span, turn, None)
 
     async def _speak_stream(
         self, stream, span: TurnSpan, turn: Turn, ack_task: asyncio.Task | None

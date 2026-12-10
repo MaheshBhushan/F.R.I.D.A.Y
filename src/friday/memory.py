@@ -29,48 +29,43 @@ from pathlib import Path
 
 from friday.core.paths import FRIDAY_HOME
 
-DEFAULT_DB_PATH = FRIDAY_HOME / "memory.db"
+DEFAULT_DB_PATH = Path(os.environ.get("FRIDAY_MEMORY_DB", FRIDAY_HOME / "memory.db"))
 
 # Retrieval payload cap. ~4 chars/token is the accepted estimate for this
 # project; 800 tokens * 4 chars/token.
 MAX_RETRIEVE_CHARS = 800 * 4
 
-KINDS = ("working", "episodic", "semantic", "procedural")
+# `summary` is what consolidation writes: searchable by text like a turn, but
+# neither a fact recalled every turn nor raw material for the next fold.
+KINDS = ("working", "episodic", "semantic", "procedural", "summary")
+# Set by `forget`, never by `record`: such a row is out of every search.
+RETIRED = "retired"
 
 # Kinds recalled on every turn regardless of wording: what the user asked to be
-# remembered, and what consolidation distilled. Episodic rows only surface on a
-# text match.
+# remembered. Episodic rows and summaries only surface on a text match.
 FACT_KINDS = ("semantic", "procedural")
 MAX_FACTS = 6
 MAX_EPISODIC = 5
 # Share of the payload the stable facts may take before the episodic slice.
 FACT_BUDGET_SHARE = 0.35
-# The same text recorded twice within this window is one event (a turn can
-# reach `record` both from the loop and from a `remember` call).
+# The same turn text recorded twice within this window is one event. Facts
+# dedupe for good: a repeated fact would only take another per-turn slot.
 DEDUPE_SECONDS = 60.0
 
-_STORE: "Memory | None" = None
+_STORE: Memory | None = None
 
 
-def store() -> "Memory":
-    """Process-wide store on `$FRIDAY_MEMORY_DB` (default `DEFAULT_DB_PATH`).
+def store() -> Memory:
+    """Process-wide store on `DEFAULT_DB_PATH` (`$FRIDAY_MEMORY_DB`).
 
-    The tools and the loop must share one connection: a second
-    `sqlite3.connect` on the same file would serialise against this one's
-    writes and break the dedupe window.
+    The tools and the loop share one connection: a second `sqlite3.connect`
+    on the same file would serialise against this one's writes.
     """
     global _STORE
     if _STORE is None:
-        _STORE = Memory(Path(os.environ.get("FRIDAY_MEMORY_DB", DEFAULT_DB_PATH)))
+        _STORE = Memory(DEFAULT_DB_PATH)
     return _STORE
 
-
-def reset_store() -> None:
-    """Drop the singleton (tests, and a path switch at runtime)."""
-    global _STORE
-    if _STORE is not None:
-        _STORE.close()
-    _STORE = None
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
@@ -85,6 +80,10 @@ CREATE TABLE IF NOT EXISTS memories (
 
 CREATE INDEX IF NOT EXISTS idx_memories_project_created
     ON memories(project, created_at);
+
+-- `facts()` runs on every reasoning turn.
+CREATE INDEX IF NOT EXISTS idx_memories_kind_importance
+    ON memories(kind, importance, created_at);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     text,
@@ -166,10 +165,11 @@ class Memory:
         if kind not in KINDS:
             raise ValueError(f"unknown kind {kind!r}, expected one of {KINDS}")
         ts = time.time() if created_at is None else created_at
+        since = 0.0 if kind in FACT_KINDS else ts - DEDUPE_SECONDS
         existing = self._conn.execute(
             "SELECT id FROM memories WHERE kind = ? AND project = ? AND text = ? "
             "AND superseded_by IS NULL AND created_at >= ? ORDER BY id DESC LIMIT 1",
-            (kind, project, text, ts - DEDUPE_SECONDS),
+            (kind, project, text, since),
         ).fetchone()
         if existing is not None:
             return existing["id"]
@@ -190,11 +190,12 @@ class Memory:
         importance: float = 0.0,
         created_at: float | None = None,
     ) -> int:
-        """Replace `raw_ids` with one semantic summary row. The raw rows are
-        marked `superseded_by` (not deleted) and excluded from retrieval."""
+        """Replace `raw_ids` with one `summary` row. The raw rows are marked
+        `superseded_by` (not deleted): out of the prompt slice, still reachable
+        through `search(history=True)`."""
         summary_id = self.record(
             summary,
-            kind="semantic",
+            kind="summary",
             project=project,
             importance=importance,
             created_at=created_at,
@@ -207,23 +208,28 @@ class Memory:
         return summary_id
 
     def forget(self, row_id: int, note: str | None = None) -> int | None:
-        """Retire one row. With `note`, the row is superseded by that note (the
-        correction keeps the history); without, it is superseded by itself and
-        simply drops out of retrieval. Returns None if the id is unknown."""
+        """Retire one row so no search returns it, history included. With
+        `note`, a correction takes its place with the same project and
+        importance. Returns the correction's id, the row's own id without a
+        note, or None if the id is unknown or already forgotten."""
         row = self._conn.execute(
-            "SELECT id FROM memories WHERE id = ? AND superseded_by IS NULL", (row_id,)
+            "SELECT id, project, importance FROM memories WHERE id = ? AND kind != ?",
+            (row_id, RETIRED),
         ).fetchone()
         if row is None:
             return None
+        replacement = row_id
         if note:
-            summary_id = self.record(note, kind="semantic", importance=0.5)
-        else:
-            summary_id = row_id
+            replacement = self.record(
+                note, kind="semantic", project=row["project"],
+                importance=max(row["importance"], 0.5),
+            )
         self._conn.execute(
-            "UPDATE memories SET superseded_by = ? WHERE id = ?", (summary_id, row_id)
+            "UPDATE memories SET superseded_by = ?, kind = ? WHERE id = ?",
+            (replacement, RETIRED, row_id),
         )
         self._conn.commit()
-        return summary_id
+        return replacement
 
     # -- reads -----------------------------------------------------------
 
@@ -234,12 +240,17 @@ class Memory:
         project: str | None = None,
         since: float | None = None,
         limit: int = 5,
+        history: bool = False,
     ) -> list[sqlite3.Row]:
-        """Relevance-ranked (BM25) rows, filtered by project/recency,
-        excluding superseded rows. `limit` caps the row count returned --
-        callers needing every row in a window (timeline queries) pass a
-        query of '' to skip the MATCH clause instead of raising `limit`."""
-        clauses = ["m.superseded_by IS NULL"]
+        """Relevance-ranked (BM25) rows, filtered by project/recency.
+
+        Superseded rows are excluded unless `history` is set: the prompt slice
+        wants the consolidated summary, but a deliberate recall must still
+        reach the detail a summary folded away. Forgotten rows stay out either
+        way. `limit` caps the row count returned -- callers needing every row
+        in a window (timeline queries) pass a query of '' to skip the MATCH
+        clause instead of raising `limit`."""
+        clauses = [f"m.kind != '{RETIRED}'" if history else "m.superseded_by IS NULL"]
         params: list = []
         fts_q = _fts_query(query) if query else None
 
@@ -324,3 +335,13 @@ class Memory:
         newest first -- the project-timeline query ("what happened this
         week"), independent of text relevance."""
         return self.search("", project=project, since=since, limit=limit)
+
+    def settled_episodes(self, before: float) -> list[sqlite3.Row]:
+        """Live episodic rows created before `before`, oldest first -- the
+        input to consolidation."""
+        return self._conn.execute(
+            "SELECT id, project, text, created_at FROM memories "
+            "WHERE kind = 'episodic' AND superseded_by IS NULL AND created_at < ? "
+            "ORDER BY created_at",
+            (before,),
+        ).fetchall()

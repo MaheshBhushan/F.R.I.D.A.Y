@@ -131,6 +131,12 @@ def test_speex_stays_off_without_the_wheel(monkeypatch):
     assert wake._model_options(None, None)["enable_speex_noise_suppression"] is True
 
 
+def test_speex_zero_forces_it_off_even_with_the_wheel(monkeypatch):
+    monkeypatch.setattr(wake, "_speex_available", lambda: True)
+    monkeypatch.setenv("FRIDAY_WAKE_SPEEX", "0")
+    assert "enable_speex_noise_suppression" not in wake._model_options(None, None)
+
+
 def test_hits_env_is_clamped_to_at_least_one(monkeypatch):
     monkeypatch.setenv("FRIDAY_WAKE_HITS", "0")
     detector = wake.WakeWordDetector()

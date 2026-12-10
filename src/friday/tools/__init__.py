@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from friday import agents as coding_agents
-from friday.permissions import RISK, ApprovalCallback, PermissionDenied, authorize
+from friday.permissions import RISK, ApprovalCallback, PermissionDenied, Risk, authorize
 from friday.tools.sanitize import safe_argv, safe_path
 # Imported as a module, not `from ... import screenshot`: the function
 # would shadow the `friday.tools.screenshot` submodule attribute.
@@ -36,7 +36,9 @@ from friday.tools import clis as _clis
 # Tools whose results carry local file content into the conversation, and
 # tools that send conversation content to a third party. Once a turn has used
 # a source, the sinks stop auto-executing (see `execute(tainted=...)`).
-TAINT_SOURCES = frozenset({"read_file", "read_outlook_mail"})
+# `recall_history` returns other agents' transcripts and wiki pages, which can
+# hold text pasted from mail or web pages, so it is a source too.
+TAINT_SOURCES = frozenset({"read_file", "read_outlook_mail", "recall_history"})
 EXFIL_SINKS = frozenset({"web_search", "screenshot"})
 
 _UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,128}$")
@@ -266,6 +268,7 @@ TOOLS: dict[str, Callable[..., Awaitable[str]]] = {
     "remember": _memory_tools.remember,
     "recall": _memory_tools.recall,
     "forget": _memory_tools.forget,
+    "recall_history": _memory_tools.recall_history,
 }
 
 # Order is load-bearing: `tools` is rendered before `system` and sits inside
@@ -417,30 +420,47 @@ TOOL_SPECS: list[dict] = [
     _memory_tools.REMEMBER_SPEC,
     _memory_tools.RECALL_SPEC,
     _memory_tools.FORGET_SPEC,
+    _memory_tools.HISTORY_SPEC,
 ]
 
 # The user's own CLIs ($FRIDAY_HOME/clis.toml), appended after the built-ins
 # so those keep their place in the cached prefix. Each gets its risk tier from
 # the config; one that reads mail or messages taints the turn, and its
 # configured sending commands are sinks that taint escalates.
-USER_CLIS = _clis.load()
+#
+# Every CLI is executable and tiered, but only hand-written ones get a spec of
+# their own. Scanned ones are reached through `cli_run` (and read through
+# `cli_help`), which `execute` rewrites into the real `cli_<name>` call before
+# authorizing it. Built from the same snapshot as the hints.
+USER_CLIS = [entry.cli for entry in _clis.registry()]
 _CLI_BY_TOOL = {c.tool_name: c for c in USER_CLIS}
 for _cli in USER_CLIS:
     TOOLS[_cli.tool_name] = _clis.tool_fn(_cli)
-    TOOL_SPECS.append(_clis.spec(_cli))
     RISK[_cli.tool_name] = _cli.risk
+    if not _cli.generated:
+        TOOL_SPECS.append(_clis.spec(_cli))
 
 # Discovery last: these names are stable, the entries above are not.
 TOOLS["cli_search"] = _clis.search
-TOOLS["cli_help"] = _clis.help
-TOOL_SPECS.extend((_clis.SEARCH_SPEC, _clis.HELP_SPEC))
+TOOL_SPECS.extend((_clis.SEARCH_SPEC, _clis.HELP_SPEC, _clis.RUN_SPEC))
 TAINT_SOURCES = TAINT_SOURCES | {c.tool_name for c in USER_CLIS if c.private}
+
+# Writes that outlive the turn. After a taint source they need approval, or
+# text planted in an email could become a "fact" recalled on every later turn.
+PERSISTENT_SINKS = frozenset({"remember", "forget"})
 
 
 def is_exfil(name: str, arguments: dict) -> bool:
-    """Whether this call can carry the turn's content off the machine."""
+    """Whether this call can carry the turn's content off the machine.
+
+    A hand-written CLI is a sink only on its configured `sends` commands. A
+    scanned one has no such list, and many can reach the network (`fleet
+    exec`, agent CLIs), so any of them that is not read-only counts.
+    """
     cli = _CLI_BY_TOOL.get(name)
     if cli is not None:
+        if cli.generated:
+            return cli.risk is not Risk.READ_ONLY
         return cli.sends_with(arguments.get("args"))
     return name in EXFIL_SINKS
 
@@ -487,8 +507,10 @@ async def execute(
     through a search query, a screenshot or a reply."""
     registry = TOOLS if registry is None else registry
     try:
-        await authorize(name, arguments, approve,
-                        force_approval=tainted and is_exfil(name, arguments))
+        if name in _clis.DISPATCHERS:
+            name, arguments = _clis.resolve(name, arguments)
+        escalate = tainted and (is_exfil(name, arguments) or name in PERSISTENT_SINKS)
+        await authorize(name, arguments, approve, force_approval=escalate)
         fn = registry.get(name)
         if fn is None:
             raise PermissionDenied(f"unrecognised tool {name!r}: no implementation")
@@ -499,4 +521,6 @@ async def execute(
         return ToolOutcome(tool_use_id, name, f"BAD ARGUMENTS: {exc}", is_error=True)
     except Exception as exc:  # tool failures are data, not crashes
         return ToolOutcome(tool_use_id, name, f"ERROR: {type(exc).__name__}: {exc}", is_error=True)
+    # `name` is the resolved tool, so taint and music checks see the program
+    # that ran rather than the dispatcher.
     return ToolOutcome(tool_use_id, name, content, arguments=dict(arguments))

@@ -7,9 +7,11 @@ model: a turn that reads like real work ("fix the retry loop in vektordb",
 the right checkout, instead of being answered in one paragraph by the voice
 model and forgotten. Everything else still goes to the brain.
 
-Routing is deliberately dumb and explainable: a signal word (a complex verb, or
-"delegate"), plus a project the checkout map knows. `plan()` returns a reason so
-a wrong route can be read back out of the log instead of guessed at.
+Routing is deliberately dumb and explainable. A request is delegated when it
+starts with a work verb and names a checkout the map knows, or when it says to
+delegate in so many words ("hand this off to claude"). A question never is,
+whatever words it contains. `plan()` returns a reason so a wrong route can be
+read back out of the log instead of guessed at.
 
 Checkouts come from `~/.friday/projects.toml`:
 
@@ -44,32 +46,33 @@ AGENTS: dict[str, tuple[str, ...]] = {
 }
 SAFE_ENV = "FRIDAY_DELEGATE_SAFE"
 
-# First launch in a checkout asks two things before the task: trust the folder,
-# and whether to use ANTHROPIC_API_KEY from the environment. Both are lists
-# whose cursor starts on the *first* option, and the right answer differs:
-# trust means Yes, the API-key question means No (the subscription login is
-# what the user already pays for) unless no login exists.
+# First launch in a checkout asks to trust the folder; the cursor starts on
+# "No, exit", so the task would be swallowed without an answer.
 _TRUST_PROMPT = re.compile(r"(trust this folder|trust the files)", re.IGNORECASE)
-_API_KEY_PROMPT = re.compile(r"use this API key", re.IGNORECASE)
 _CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
 
-# "hand this to claude", "use omp", "start a codex session" ...
 _AGENT_WORDS = {name: re.compile(rf"\b{name}\b", re.IGNORECASE) for name in AGENTS}
-_DELEGATE_WORDS = re.compile(
-    r"\b(delegate|hand (this|it) (off|over)|start (a |an )?(claude|omp|agent) session|"
-    r"spin up (a |an )?(session|agent)|get (claude|omp) to)\b",
+# Asking for delegation in so many words. Naming an agent alone is not one:
+# "check my claude limits" is a lookup.
+_DELEGATE_RE = re.compile(
+    r"\b(delegate|hand (this|it) (off|over)"
+    r"|(start|spin up|open) (a |an )?(new )?(claude|omp|agent|coding) (session|agent)"
+    r"|(get|have|ask|tell) (claude|omp) to)\b",
     re.IGNORECASE,
 )
-# Verbs that mean work rather than an answer.
-_WORK_WORDS = re.compile(
-    r"\b(implement|refactor|debug|root[- ]cause|fix|migrate|port|rewrite|"
-    r"write (the )?tests?|add (a |the )?tests?|build|review|benchmark|profile|"
+_QUESTION_RE = re.compile(
+    r"^(did|do|does|is|are|was|were|what|what's|whats|how|why|when|where|who|"
+    r"which|should|have|has|can i|could i)\b",
+    re.IGNORECASE,
+)
+# A work verb that *leads* the request, after optional politeness. Verbs that
+# double as nouns or lookups (port, profile, review, build status) are left out.
+_WORK_RE = re.compile(
+    r"^(?:(?:please|now|then|ok(?:ay)?|so|and|hey|friday|go|can you|could you|"
+    r"would you|i need you to|i want you to)[\s,]+)*"
+    r"(implement|refactor|debug|root[- ]cause|fix|migrate|rewrite|"
+    r"write (?:the |a |some )?tests?|add (?:a |the |some )?tests?|build|benchmark|"
     r"figure out why|track down)\b",
-    re.IGNORECASE,
-)
-# A question about the machine is a lookup, not a job.
-_LOOKUP_WORDS = re.compile(
-    r"\b(how (much|many)|what('s| is) (the|my)|is (it|there|the)|did (we|i))\b",
     re.IGNORECASE,
 )
 MIN_WORDS = 4
@@ -78,7 +81,7 @@ MAX_TASK_CHARS = 2000
 DEFAULT_PROJECTS: dict[str, dict] = {
     "friday": {
         "path": str(PROJECT_ROOT),
-        "words": ["friday", "wake word", "voice loop", "the loop", "router"],
+        "words": ["friday", "wake word", "voice loop"],
     },
 }
 
@@ -93,9 +96,7 @@ class Delegation:
     @property
     def argv(self) -> tuple[str, ...]:
         base = AGENTS[self.agent]
-        if os.environ.get(SAFE_ENV, "").strip() == "1":
-            base = (base[0],)
-        return (*base, self.prompt)
+        return (*(base[:1] if safe_mode() else base), self.prompt)
 
     @property
     def prompt(self) -> str:
@@ -110,18 +111,30 @@ def disabled() -> bool:
     return os.environ.get(DISABLE_ENV, "1").strip() == "0"
 
 
+_PROJECTS: tuple[float, dict[str, dict]] | None = None
+
+
 def _projects() -> dict[str, dict]:
+    """The checkout map, re-read only when `projects.toml` changes."""
+    global _PROJECTS
+    try:
+        mtime = CONFIG_PATH.stat().st_mtime
+    except OSError:
+        mtime = -1.0
+    if _PROJECTS is not None and _PROJECTS[0] == mtime:
+        return _PROJECTS[1]
     projects = {name: dict(entry) for name, entry in DEFAULT_PROJECTS.items()}
     try:
         data = tomllib.loads(CONFIG_PATH.read_text())
     except (OSError, tomllib.TOMLDecodeError):
-        return projects
+        data = {}
     for name, entry in data.items():
         if isinstance(entry, dict) and str(entry.get("path", "")).strip():
             projects[name] = {
                 "path": str(entry["path"]).strip(),
                 "words": [str(w).lower() for w in entry.get("words", [])],
             }
+    _PROJECTS = (mtime, projects)
     return projects
 
 
@@ -143,14 +156,12 @@ def _match_project(text: str, projects: dict[str, dict]) -> tuple[str, str] | No
     return (best[1], best[2]) if best else None
 
 
-def _agent(text: str, explicit: bool) -> str | None:
+def _agent(text: str) -> str:
     named = [name for name, pattern in _AGENT_WORDS.items() if pattern.search(text)]
     if len(named) == 1:
         return named[0]
     override = os.environ.get("FRIDAY_DELEGATE_AGENT", "").strip()
-    if override in AGENTS:
-        return override
-    return DEFAULT_AGENT
+    return override if override in AGENTS else DEFAULT_AGENT
 
 
 DEFAULT_AGENT = "claude"
@@ -162,94 +173,96 @@ _LAST_CWD: str = ""
 def plan(text: str) -> Delegation | None:
     """A delegation for `text`, or None to answer it with the model.
 
-    Fires on an agent name or a delegate phrase, or on a work verb together
-    with a known checkout. A pure lookup ("how much disk") never fires, and a
-    turn already naming the agent does not need the work verb.
+    Fires on a delegate phrase, or on a leading work verb together with a
+    known checkout. A question is vetoed unless it also says to delegate:
+    "did we fix the retry loop in vektordb" is a lookup, not a job.
     """
     task = " ".join(text.split())
     if disabled() or len(task.split()) < MIN_WORDS:
         return None
-    named = any(pattern.search(task) for pattern in _AGENT_WORDS.values())
-    explicit = named or bool(_DELEGATE_WORDS.search(task))
+    explicit = bool(_DELEGATE_RE.search(task))
+    if not explicit and (_QUESTION_RE.match(task) or not _WORK_RE.match(task)):
+        return None
     match = _match_project(task, _projects())
     if match is None:
-        # "delegate this to claude" carries no project: fall back to the last
-        # checkout used, then to FRIDAY's own, rather than refusing.
         if not explicit:
             return None
+        # "delegate this to claude" carries no project: continue in the last
+        # checkout used, then FRIDAY's own, rather than refusing.
         match = ("last" if _LAST_CWD else "friday", _LAST_CWD or str(PROJECT_ROOT))
-    elif not explicit and not _WORK_WORDS.search(task):
-        return None
-    if not explicit and _LOOKUP_WORDS.search(task) and not _WORK_WORDS.search(task):
-        return None
-    agent = _agent(task, explicit)
-    if agent is None:
-        return None
+    agent = _agent(task)
     reason = f"{'explicit' if explicit else 'work-verb'}:{agent}:{match[0]}"
     return Delegation(agent=agent, cwd=match[1], task=task[:MAX_TASK_CHARS], reason=reason)
+
+
+def _env_prefix(agent: str) -> tuple[str, ...]:
+    """Drop ANTHROPIC_API_KEY for Claude Code when a subscription login exists.
+
+    FRIDAY loads the key for its own use. Passed through, it overrides the
+    claude.ai login (pay-per-token instead of the plan the user already pays
+    for) and opens a "use this API key?" dialog nobody can answer in a pane.
+    """
+    if agent == "claude" and _CREDENTIALS.is_file():
+        return ("env", "-u", "ANTHROPIC_API_KEY")
+    return ()
+
+
+def safe_mode() -> bool:
+    return os.environ.get(SAFE_ENV, "").strip() == "1"
 
 
 def spawn(delegation: Delegation) -> str:
     """Start the session. Blocking (tmux); call it from a thread."""
     global _LAST_CWD
-    session = agents.spawn(list(delegation.argv), delegation.cwd, delegation.agent)
+    argv = [*_env_prefix(delegation.agent), *delegation.argv]
+    session = agents.spawn(argv, delegation.cwd, delegation.agent)
     _LAST_CWD = delegation.cwd
-    _clear_startup_prompts(session)
     return session
 
 
-def _clear_startup_prompts(session: str, *, attempts: int = 16) -> None:
-    """Answer first-run dialogs so the typed task is not swallowed.
+_CURSOR_RE = re.compile(r"^\s*❯\s*(.*)$")
 
-    Two are known: the trust-folder list and the "use ANTHROPIC_API_KEY from
-    the environment" list. Both sit between spawn and the first token, and a
-    voice user cannot click them. Best effort: a pane already past them just
-    costs the sleeps.
+
+def clear_trust_prompt(session: str, *, attempts: int = 16) -> None:
+    """Choose "trust this folder" so the typed task is not swallowed.
+
+    The dialog appears once per checkout, between spawn and the first token,
+    and a voice user cannot click it. The option is picked by the text under
+    the cursor, not by position, so a reordered menu cannot turn "trust" into
+    "exit". The pane is blank for a moment after spawn, so three quiet reads
+    in a row end the wait. Blocking; call it from a thread.
     """
     import time
 
     quiet = 0
     for _ in range(attempts):
         with contextlib.suppress(Exception):
-            pane = "\n".join(agents.poll(session)["tail"])
-            if _TRUST_PROMPT.search(pane):
-                # Cursor starts on "No, exit": trust has to be chosen.
-                agents.send_key(session, "Down")
+            tail = agents.poll(session)["tail"]
+            if _TRUST_PROMPT.search("\n".join(tail)):
+                selected = next(
+                    (m.group(1) for line in tail if (m := _CURSOR_RE.match(line))), ""
+                )
+                if not selected.lower().startswith("yes"):
+                    agents.send_key(session, "Down")
+                    time.sleep(0.2)
+                    continue  # re-read: Enter only once "Yes" is under the cursor
                 agents.send_key(session, "Enter")
                 quiet = 0
-            elif _API_KEY_PROMPT.search(pane):
-                if _CREDENTIALS.is_file():
-                    agents.send_key(session, "Enter")       # keep the login
-                else:
-                    agents.send_key(session, "Down")        # no login: use the key
-                    agents.send_key(session, "Enter")
-                quiet = 0
             else:
-                # The pane is empty for a moment after spawn, so one quiet
-                # read is not proof the dialogs are done.
                 quiet += 1
                 if quiet >= 3:
                     return
         time.sleep(0.5)
 
 
-def running() -> list[str]:
-    """Agent sessions this process (or an earlier one) still has open."""
-    alive = []
-    for session in agents.list_sessions():
-        with contextlib.suppress(Exception):
-            if agents.poll(session)["status"] in ("running", "permission"):
-                alive.append(session)
-    return alive
-
-
 async def wait_settled(session: str, *, interval: float = 5.0, limit: float = 1800.0) -> dict:
     """Poll until the session stops running. Returns the last poll result.
 
     A dialog can appear *after* the work (Claude offers "Apply to all models"
-    once the task is done). Nobody can click it, so Enter accepts the
-    highlighted option and the wait continues; otherwise every finished task
-    would sit until the limit and be reported as still working.
+    once the task is done). In the default unattended mode nobody can click
+    it, so Enter accepts the highlighted option and the wait continues. In
+    `FRIDAY_DELEGATE_SAFE=1` mode prompts are the user's to answer, so the
+    wait ends on the first one and the summary says it is waiting.
     """
     import asyncio
     import time
@@ -258,11 +271,14 @@ async def wait_settled(session: str, *, interval: float = 5.0, limit: float = 18
     result = await asyncio.to_thread(agents.poll, session)
     dismissed: str | None = None
     while result["status"] in ("running", "permission"):
-        pane = "\n".join(result.get("tail", []))
-        if result["status"] == "permission" and pane != dismissed:
-            dismissed = pane
-            with contextlib.suppress(Exception):
-                agents.send_key(session, "Enter")
+        if result["status"] == "permission":
+            if safe_mode():
+                break
+            pane = "\n".join(result.get("tail", []))
+            if pane != dismissed:
+                dismissed = pane
+                with contextlib.suppress(Exception):
+                    agents.send_key(session, "Enter")
         if time.monotonic() - started > limit:
             break
         await asyncio.sleep(interval)
@@ -271,7 +287,8 @@ async def wait_settled(session: str, *, interval: float = 5.0, limit: float = 18
     return result
 
 
-_RULE_RE = re.compile(r"[─━═_\-\s]+")
+# Separator rules and the empty input prompt (`❯`, `>`): chrome, not output.
+_RULE_RE = re.compile(r"[─━═_\-\s❯>›]+")
 _FOOTER_RE = re.compile(
     r"(shift\+tab|bypass permissions|esc to interrupt|ctrl\+c to interrupt"
     r"|enter to confirm|esc to close|esc to cancel|\? for shortcuts"

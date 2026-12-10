@@ -1,31 +1,34 @@
-"""Write `clis.generated.toml`: every executable on PATH FRIDAY may drive.
+"""Write `clis.generated.toml`: every user-level executable FRIDAY may drive.
 
 Hand-writing a registry entry per tool was the bottleneck: 10 curated CLIs
-against ~90 installed. This walks the PATH, asks each program for `--help`,
-keeps the one-line description it prints, and writes the registry that
-`friday.tools.clis.load` reads *after* the hand-written file -- so curation is
-never overwritten, and a tool the scan misses can still be added by hand.
+against ~90 installed. This walks the user bin directories, asks each program
+for `--help`, keeps the first useful lines it prints, and writes the registry
+that `friday.tools.clis.load` reads *after* the hand-written file -- so
+curation is never overwritten, and a tool the scan misses can still be added
+by hand.
 
     .venv/bin/python -m friday.scripts.scan_clis --dry-run
     .venv/bin/python -m friday.scripts.scan_clis           # writes the file
 
-Risk defaults to `machine_modifying` unless the name is in READ_ONLY: a wrong
-`read_only` runs something unattended, a wrong `machine_modifying` only asks.
+Every generated entry is `machine_modifying`. Promoting one to `read_only`, or
+giving it a deny list, is a curation decision: copy it into `clis.toml`.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import os
 import re
 import shutil
 import signal
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from friday.tools.clis import CONFIG_PATH, _NAME_RE, _generated_path
+from friday.tools.clis import _NAME_RE, CONFIG_PATH, _generated_path, _parse
 
 TARGET = _generated_path(CONFIG_PATH)
 HELP_TIMEOUT = 3.0
@@ -51,11 +54,19 @@ nmcli pactl wpctl playerctl notify-send xdg-open open gio ffmpeg convert magick
 friday
 """.split())
 
+# Language toolchains and their proxies: a dozen rustup shims or a python3.N are
+# not "the user's tools", and each one is a wasted registry entry.
+SKIP_TOOLCHAIN = frozenset("""
+cargo cargo-clippy cargo-fmt cargo-miri clippy-driver rls rust-analyzer rust-gdb
+rust-gdbgui rust-lldb rustc rustdoc rustfmt rustup python3.11 python3.12
+python3.13 python3.14 tmux git node npm npx
+""".split())
+
 # GUI launchers, only reached by a `--dir /usr/bin` scan: `steam --help` boots
 # the whole pressure-vessel runtime and puts a zenity error dialog on screen
 # when the container cannot open X. Their `.desktop` entries already reach them
 # through `open_app`.
-SKIP_GUI = frozenset("steam steam_msg.sh")
+SKIP_GUI = frozenset({"steam", "steam_msg.sh"})
 
 # Backup copies, shell fragments and lock files in a bin dir.
 _SKIP_SUFFIX = (".sh", ".lock")
@@ -64,15 +75,23 @@ _SKIP_SUFFIX = (".sh", ".lock")
 def _skip_name(name: str) -> bool:
     return (
         name in SKIP
+        or name in SKIP_TOOLCHAIN
         or name in SKIP_GUI
+        # MCP servers (`fleet-mcp`, `playwright-mcp-desktop`) start a server
+        # when run: they are for agent harnesses, not one-shot voice calls.
+        or "mcp" in name.split("-")
         or name.startswith("__")
         or name.startswith(".")
         or name.endswith(_SKIP_SUFFIX)
         or ".bak-" in name
     )
 
+
 # Tools whose output carries mail, messages or session transcripts.
-PRIVATE = frozenset({"inboxkit", "inboxkit-app", "thd", "thd-mail-alerts", "li", "tg", "later", "dejavu", "deja"})
+PRIVATE = frozenset({
+    "inboxkit", "inboxkit-app", "thd", "thd-mail-alerts", "li", "tg", "later",
+    "dejavu", "deja", "wiki",
+})
 # Tools that send or publish as the user on some subcommand.
 SENDS = {
     "thd": ["mail send", "mail reply", "mail forward", "ilearn submit"],
@@ -82,12 +101,6 @@ SENDS = {
     "docshare": ["upload"],
     "later": ["add"],
 }
-# Read-only by construction.
-READ_ONLY = frozenset("""
-dejavu deja claude-limits d1-usage-monitor herdr kaggle jp np nyx-feed reel
-savevault see shipwatch status steam steam-status torrents qb torrents-status
-docshare gm graveyard ev pulp
-""".split())
 # Nobody answers a prompt at 3 a.m.; these hold the command stream open.
 DENY = {
     "herdr": ["tui", "automate", "mod"],
@@ -116,12 +129,15 @@ def _clean(text: str) -> str:
     return _CTRL_RE.sub("", _ANSI_RE.sub("", text))
 
 
-def _describe(program: Path) -> str:
+def _describe(program: Path, *, cwd: str) -> str:
     """The useful first lines of `--help` (stdout, else stderr), or "".
 
     More than one line on purpose: a bare description makes the model call
     `cli_help` to learn the subcommands, and that costs a tool round. Usage
     lines are dropped, subcommand lines are kept.
+
+    `cwd` is a throwaway directory: plenty of programs ignore `--help` and run,
+    writing keys, logs and build output wherever they were started.
     """
     env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "80"}
     # Own session, killed as a group on timeout: some programs daemonise on
@@ -131,7 +147,7 @@ def _describe(program: Path) -> str:
         proc = subprocess.Popen(
             [str(program), "--help"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
-            env=env, stdin=subprocess.DEVNULL, start_new_session=True,
+            env=env, stdin=subprocess.DEVNULL, start_new_session=True, cwd=cwd,
         )
     except OSError:
         return ""
@@ -175,25 +191,47 @@ def _candidates(dirs: list[Path]) -> dict[str, Path]:
 
 
 def scan(dirs: list[Path], *, curated: set[str]) -> dict[str, dict]:
-    candidates = {n: p for n, p in _candidates(dirs).items() if n not in curated}
+    """Registry entries for the programs in `dirs`.
+
+    `curated` holds the resolved paths of the hand-written CLIs: an alias of a
+    curated program (`graveyard` for `gm`) is skipped, or it would run without
+    the curated deny list. Aliases among the scanned ones (`o`/`omp`,
+    `deja`/`dejavu`) collapse to one entry under the program's own name, which
+    is also the name `DENY`, `SENDS` and `PRIVATE` are keyed by.
+    """
+    by_program: dict[str, list[tuple[str, Path]]] = {}
+    for name, path in _candidates(dirs).items():
+        real = os.path.realpath(path)
+        if real not in curated:
+            by_program.setdefault(real, []).append((name, path))
+    candidates: dict[str, Path] = {}
+    for real, names in by_program.items():
+        own = os.path.basename(real)
+        name, path = next(
+            ((n, p) for n, p in names if n == own), max(names, key=lambda np_: len(np_[0]))
+        )
+        candidates[name] = path
     # Each probe can block for HELP_TIMEOUT, so run them together: serially the
     # ~90 programs cost over a minute, mostly waiting on the ones that start a
     # TUI instead of printing help.
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        described = dict(zip(candidates, pool.map(_describe, candidates.values())))
+    with tempfile.TemporaryDirectory(prefix="friday-scan-") as scratch, \
+            ThreadPoolExecutor(max_workers=12) as pool:
+        probe = functools.partial(_describe, cwd=scratch)
+        described = dict(zip(candidates, pool.map(probe, candidates.values()), strict=True))
 
-    entries = {}
-    for name, about in described.items():
-        entries[name] = {
-            # A tool that prints no help is still a tool: name it so the model
-            # can find and probe it, and say so rather than inventing prose.
-            "about": about or f"{name}: no help text; call cli_help for usage",
-            "risk": "read_only" if name in READ_ONLY else "machine_modifying",
+    return {
+        name: {
+            "about": about,
+            "risk": "machine_modifying",
             "private": name in PRIVATE,
             "sends": SENDS.get(name, []),
             "deny": DENY.get(name, []),
         }
-    return entries
+        # A program that prints no help cannot be described, and probing it
+        # again from a voice turn would just run it.
+        for name, about in described.items()
+        if about
+    }
 
 
 def render(entries: dict[str, dict]) -> str:
@@ -228,15 +266,13 @@ def _list(values: list[str]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="scan_clis")
     parser.add_argument("--dir", action="append", default=None,
-                        help="PATH directory to scan (default: PATH plus ~/.local/bin, ~/.bun/bin)")
+                        help="directory to scan, repeatable (default: the user bin dirs)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default=str(TARGET))
     args = parser.parse_args(argv)
 
     dirs = [Path(d) for d in (args.dir or _default_dirs())]
-    curated = set()
-    from friday.tools.clis import _parse
-    curated = {cli.name for cli in _parse(CONFIG_PATH)}
+    curated = {os.path.realpath(cli.program) for cli in _parse(CONFIG_PATH)}
 
     entries = scan(dirs, curated=curated)
     text = render(entries)

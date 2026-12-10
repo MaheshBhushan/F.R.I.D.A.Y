@@ -213,34 +213,48 @@ sends = ["mail send", "mail reply", "mail forward"]
 ### The rest of your tools
 
 `.venv/bin/python -m friday.scripts.scan_clis` writes
-`~/.friday/clis.generated.toml`: every executable in `~/.local/bin`,
-`~/.bun/bin`, `~/.cargo/bin`, `~/bin` and `/usr/local/bin`, with the first
-useful lines of its own `--help`. Hand-written tables in `clis.toml` win, so
-curation is never overwritten; add a table there to correct a generated entry.
+`~/.friday/clis.generated.toml`: the executables in `~/.local/bin`,
+`~/.bun/bin`, `~/.cargo/bin`, `~/bin` and `/usr/local/bin` that describe
+themselves in `--help`, with the first useful lines of it. It skips shell
+plumbing, toolchain shims (rustup, `python3.N`), MCP servers and GUI launchers,
+and it skips any alias of a hand-written CLI by resolved path (`graveyard` is
+`gm`), so a curated deny list cannot be walked around. Probes run in a
+throwaway directory, killed as a process group after 3 s. Restart FRIDAY after
+a re-scan.
 
-You do not have to say a tool's name. Three things route on their own:
+Hand-written tables in `clis.toml` win and keep their own tool. Scanned ones
+share one dispatcher, `cli_run(name, args)`, which keeps the prompt small: 74
+tool specs were ~13k tokens on every reasoning turn. `execute` resolves the
+dispatcher to the real `cli_<name>` before authorizing, so tier, taint and
+approval apply to the program itself; `cli_help` is gated the same way, since
+plenty of programs run instead of printing help.
 
-- Every registry entry is a tool, described the way it describes itself, so the
-  model picks by task.
-- `hints()` runs on the interim transcript and puts the tools whose words match
-  the request into `<likely_tools>`. `TRIGGERS` in `src/friday/tools/clis.py`
-  adds the words a request uses but a `--help` never prints ("disk", "mail",
-  "share") to the match.
-- `cli_search` looks a tool up by task words, and `cli_help` prints its usage,
-  so an unplanned tool is still reachable mid-request.
+Every scanned CLI is `machine_modifying`, and once a turn has read mail or
+other private output every scanned CLI counts as a way off the machine.
+Promoting one to `read_only` or giving it a deny list means copying its table
+into `clis.toml`.
 
-Generated entries default to `machine_modifying`; a wrong `read_only` runs
-something unattended, a wrong `machine_modifying` only asks.
+You do not have to say a tool's name:
+
+- `hints()` runs on the interim transcript and puts the CLIs whose words match
+  the request into `<likely_tools>`, written as the call to make; the best match
+  carries its usage lines. `TRIGGERS` in `src/friday/tools/clis.py` adds the
+  words a request uses but a `--help` never prints ("disk", "mail", "share").
+- `cli_search` looks a tool up by task words mid-request.
 
 ## Delegating real work
 
 A request that reads like a coding job starts a Claude Code or OMP session in
 the matching checkout and reports back, instead of being answered in one spoken
 paragraph. `src/friday/delegate.py` decides before the model is called:
-an agent name ("with claude", "hand this to omp") or a delegate phrase is
-enough on its own, otherwise a work verb (fix, refactor, debug, migrate, write
-tests, review …) must also name a known checkout. Lookups ("how much disk") stay
-with the model.
+
+- A request that *starts* with a work verb (fix, refactor, debug, migrate,
+  rewrite, build, write tests …, after "please"/"can you") and names a known
+  checkout is delegated.
+- So is one that says so in words: "delegate …", "hand this off to omp",
+  "start a claude session", "get claude to …".
+- A question never is ("did we fix the retry loop in vektordb", "how much does
+  claude cost"), and naming an agent alone is not a request to start one.
 
 Checkouts live in `~/.friday/projects.toml`:
 
@@ -250,34 +264,48 @@ path = "/run/media/maheshk/New Volume/MK-solutions/vektordb"
 words = ["vektordb", "hnsw", "vector db"]
 ```
 
-- `words` are what a spoken request says instead of the project name.
+- `words` are what a spoken request says instead of the project name. Avoid
+  everyday words there: every one is a way for a request to start an agent.
 - "delegate this to claude" with no project continues in the last checkout used,
   then in FRIDAY's own.
-- The agent starts with approval prompts off (`--dangerously-skip-permissions`,
-  `omp --auto-approve`) because nobody can click a tmux pane. `FRIDAY_DELEGATE_SAFE=1`
-  drops the flag and leaves the prompts.
-- First-run dialogs (trust this folder, use the environment API key) are answered
-  on spawn, and a dialog that appears after the work is accepted while the
-  outcome is awaited. When the session settles, FRIDAY says what happened on its
-  own span, so a finished task is announced even though the turn is long over.
+- The route passes the same approval gate as the model's `delegate_coding_agent`
+  tool, so `FRIDAY_AUTO_APPROVE=0` asks first.
+- The agent starts with its own approval prompts off
+  (`--dangerously-skip-permissions`, `omp --auto-approve`), because nobody can
+  click a tmux pane, and is told to commit when its tests are green.
+  `FRIDAY_DELEGATE_SAFE=1` keeps the prompts and stops waiting at the first one.
+- Claude Code starts without `ANTHROPIC_API_KEY` when a claude.ai login exists,
+  so it bills the subscription rather than the API. The trust-this-folder
+  dialog is answered by the text under the cursor.
+- When the session settles, the outcome goes to memory and is spoken in the next
+  idle moment (within 10 minutes); it never talks over a turn.
 - `FRIDAY_DELEGATE=0` turns the routing off; the tools stay callable by hand.
 
 ## Memory
 
 `src/friday/memory.py` is SQLite with FTS5. Three tools let the model use it
 deliberately: `remember` (one durable fact, self-contained, kind `semantic` or
-`procedural`), `recall` (search beyond what was retrieved) and `forget`
-(supersede a stale row, optionally with the correction).
+`procedural`), `recall` (search, folded history included) and `forget` (retire
+a row, optionally with the correction).
 
 Retrieval splits its payload: the highest-importance facts are recalled on
 every turn regardless of wording, and episodic rows fill what is left on a text
-match. The payload is capped at 800 tokens.
+match. The payload is capped at 800 tokens. An identical fact is stored once.
+
+`recall_history` reaches the memory the user's coding agents already share: the
+wiki (`wiki search` / `wiki read`) and past Claude Code, Codex and OMP sessions
+(`dejavu pack`), both local and sub-second, queried together and capped at
+~3.5k characters. Neither is put into the prompt by default; the model calls it
+for "what did we decide …" and similar. Its output taints the turn, and in a
+tainted turn `remember`/`forget` need approval, so text planted in a mail or a
+transcript cannot become a fact recalled on every later turn.
 
 `~/.friday/memory.db` grows, so `friday install` also installs
-`friday-consolidate.timer`, which nightly folds a settled project's episodic
-rows into one `semantic` summary and marks the raw rows superseded (kept, not
-deleted, and no longer retrieved). Run it by hand with
-`.venv/bin/python -m friday.scripts.consolidate_memory --dry-run`.
+`friday-consolidate.timer`, which nightly folds each project's turns older than
+30 days into one `summary` row per month. The raw rows are kept: out of the
+per-turn slice, still found by `recall`. Summaries are not facts, so they never
+take a slot from something the user asked FRIDAY to remember. Run it by hand
+with `.venv/bin/python -m friday.scripts.consolidate_memory --dry-run`.
 
 ## Wake word accuracy
 
@@ -381,10 +409,10 @@ deploy/          systemd user-service template
 | `FRIDAY_SCREENSHOT` | Allow the `screenshot` tool to send the display to the reasoning model for "what am I looking at" turns (`1`/`0`) | `1` |
 | `FRIDAY_WAKE_VAD` | Silero VAD score a frame must also reach for a wake prediction to count; `0` disables the gate | `0.5` |
 | `FRIDAY_WAKE_HITS` | Consecutive frames above threshold before a wake fires | `2` |
-| `FRIDAY_WAKE_SPEEX` | Force Speex noise suppression (`1`); it is on automatically when `speexdsp_ns` is installed | auto |
+| `FRIDAY_WAKE_SPEEX` | Speex noise suppression: `1` forces on, `0` forces off; otherwise on when `speexdsp_ns` is installed | auto |
 | `FRIDAY_DELEGATE` | Route work-like requests to a coding agent (`0` disables) | `1` |
 | `FRIDAY_DELEGATE_AGENT` | Agent used when the request names none | `claude` |
-| `FRIDAY_DELEGATE_SAFE` | Keep the agents' own approval prompts instead of bypassing them | unset |
+| `FRIDAY_DELEGATE_SAFE` | Keep the agents' own approval prompts (and stop waiting at the first one) instead of bypassing them | unset |
 | `FRIDAY_PROJECTS` | Checkout map for delegation | `~/.friday/projects.toml` |
 | `FRIDAY_VAD_PAUSE_MS` | Local silence before entering possible-end state | `400` |
 | `FRIDAY_ENDPOINT_FAST_MS` | Total silence fallback for short complete commands | `650` |

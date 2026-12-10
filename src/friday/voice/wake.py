@@ -75,10 +75,8 @@ def _env_float(name: str, fallback: float, *, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def _env_int(name: str, given: int | None, fallback: int, *, low: int) -> int:
+def _env_int(name: str, fallback: int, *, low: int) -> int:
     raw = os.environ.get(name, "").strip()
-    if given is not None:
-        return max(low, given)
     try:
         return max(low, int(raw)) if raw else fallback
     except ValueError:
@@ -102,7 +100,8 @@ def _model_options(vad_threshold: float | None, speex: bool | None) -> dict:
     if vad > 0:
         options["vad_threshold"] = vad
     if speex is None:
-        speex = os.environ.get(_SPEEX_ENV, "").strip() == "1" or _speex_available()
+        forced = os.environ.get(_SPEEX_ENV, "").strip()
+        speex = forced == "1" if forced in ("0", "1") else _speex_available()
     if speex:
         options["enable_speex_noise_suppression"] = True
     return options
@@ -222,7 +221,10 @@ class WakeWordDetector:
         self.threshold = threshold
         self.warmup_chunks = warmup_chunks
         self.model_names = model_names
-        self.min_hits = _env_int(_HITS_ENV, min_hits, DEFAULT_MIN_HITS, low=1)
+        self.min_hits = (
+            max(1, min_hits) if min_hits is not None
+            else _env_int(_HITS_ENV, DEFAULT_MIN_HITS, low=1)
+        )
         self._hits = 0
         # Warmup starts already satisfied. It is a property of a live capture
         # stream, not of the detector, so file-fed callers (tests, run_bench,
@@ -308,45 +310,40 @@ class WakeWordDetector:
         scores = self._model.predict(frame)
         if self._fed <= self.warmup_chunks:
             return None
-        if scores:
-            top, peak = max(scores.items(), key=lambda kv: kv[1])
-            if peak >= SCORE_LOG_FLOOR:
-                # A near-miss is the whole diagnosis for "it does not hear me":
-                # steady 0.3s mean the voice is landing but under threshold,
-                # while a flat 0.0 means the word being spoken is not the word
-                # the model was trained on.
-                events.debug("wake-score", model=top, score=float(peak))
-        hit = False
-        for name, score in scores.items():
-            if score >= self.threshold:
-                hit = True
-                self._hits += 1
-                if self._hits < self.min_hits:
-                    continue
-                self._hits = 0
-                if span is not None:
-                    span.mark("speech_started")
-                preroll = b"".join(self._ring)
-                events.emit("wake", model=name, score=float(score),
-                            preroll=f"{(len(preroll) // 2) / SAMPLE_RATE:.2f}s")
-                live: asyncio.Queue[bytes | None] = asyncio.Queue()
-                if handoff:
-                    self._active_live = live
-                return WakeDetection(
-                    model=name,
-                    score=float(score),
-                    timestamp=time.time(),
-                    turn_id=span.turn_id if span is not None else "",
-                    preroll=preroll,
-                    preroll_samples=len(preroll) // 2,
-                    preroll_seconds=(len(preroll) // 2) / SAMPLE_RATE,
-                    live=live,
-                )
-        # A frame under threshold breaks the run; the debounce counts a
-        # *consecutive* stretch, not two hits anywhere.
-        if not hit:
+        name, score = max(scores.items(), key=lambda kv: kv[1]) if scores else ("", 0.0)
+        if score >= SCORE_LOG_FLOOR:
+            # A near-miss is the whole diagnosis for "it does not hear me":
+            # steady 0.3s mean the voice is landing but under threshold,
+            # while a flat 0.0 means the word being spoken is not the word
+            # the model was trained on.
+            events.debug("wake-score", model=name, score=float(score))
+        if score < self.threshold:
+            # A frame under threshold breaks the run: the debounce counts a
+            # *consecutive* stretch of frames, not hits from several models.
             self._hits = 0
-        return None
+            return None
+        self._hits += 1
+        if self._hits < self.min_hits:
+            return None
+        self._hits = 0
+        if span is not None:
+            span.mark("speech_started")
+        preroll = b"".join(self._ring)
+        events.emit("wake", model=name, score=float(score),
+                    preroll=f"{(len(preroll) // 2) / SAMPLE_RATE:.2f}s")
+        live: asyncio.Queue[bytes | None] = asyncio.Queue()
+        if handoff:
+            self._active_live = live
+        return WakeDetection(
+            model=name,
+            score=float(score),
+            timestamp=time.time(),
+            turn_id=span.turn_id if span is not None else "",
+            preroll=preroll,
+            preroll_samples=len(preroll) // 2,
+            preroll_seconds=(len(preroll) // 2) / SAMPLE_RATE,
+            live=live,
+        )
 
     def end_handoff(self, live: asyncio.Queue[bytes | None] | None = None) -> None:
         """Signal the current live queue is done and resume wake detection.

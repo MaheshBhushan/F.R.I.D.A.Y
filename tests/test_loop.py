@@ -557,3 +557,60 @@ def test_forget_audio_clears_the_preroll_ring(tmp_path):
     assert det.ring_samples > 0
     lp._forget_audio()
     assert det.ring_samples == 0
+
+
+# --- delegated sessions: the announcement must hand the loop back ---------
+
+
+def test_a_finished_agent_is_announced_and_the_loop_returns_to_idle(tmp_path, monkeypatch):
+    """Speaking the outcome must settle the loop back to IDLE. Left in
+    PROCESSING, every later wake word is read as a hard-stop, not a turn."""
+    from friday import delegate
+
+    lp, _detector, _played, output = _build(tmp_path, transcript_events=[])
+    monkeypatch.setattr(delegate, "clear_trust_prompt", lambda session: None)
+
+    async def settled(session, **_kw):
+        return {"status": "idle", "tail": ["Fixed the parser and committed."]}
+
+    monkeypatch.setattr(delegate, "wait_settled", settled)
+    job = delegate.Delegation(agent="claude", cwd=str(tmp_path), task="fix it", reason="t")
+
+    asyncio.run(lp._announce("friday-agent-x", job))
+
+    assert lp.audio_state is loop_mod.AudioTurnState.IDLE
+    assert output.written > 0
+
+
+def test_an_announcement_waits_out_a_busy_loop_and_never_talks_over_it(tmp_path, monkeypatch):
+    from friday import delegate
+
+    lp, _detector, _played, output = _build(tmp_path, transcript_events=[])
+    monkeypatch.setattr(delegate, "clear_trust_prompt", lambda session: None)
+    monkeypatch.setattr(loop_mod, "ANNOUNCE_IDLE_WAIT_S", 0.2)
+
+    async def settled(session, **_kw):
+        return {"status": "idle", "tail": ["done"]}
+
+    monkeypatch.setattr(delegate, "wait_settled", settled)
+    lp.audio_state = loop_mod.AudioTurnState.PROCESSING  # a turn is in flight
+    job = delegate.Delegation(agent="claude", cwd=str(tmp_path), task="fix it", reason="t")
+
+    asyncio.run(lp._announce("friday-agent-x", job))
+
+    assert output.written == 0
+    assert lp.audio_state is loop_mod.AudioTurnState.PROCESSING
+
+
+def test_a_failed_watch_is_logged_not_lost(tmp_path, monkeypatch):
+    from friday import delegate
+
+    lp, *_ = _build(tmp_path, transcript_events=[])
+
+    def boom(session):
+        raise RuntimeError("tmux server gone")
+
+    monkeypatch.setattr(delegate, "clear_trust_prompt", boom)
+    job = delegate.Delegation(agent="claude", cwd=str(tmp_path), task="fix it", reason="t")
+    asyncio.run(lp._announce("friday-agent-x", job))  # must not raise
+    assert lp.audio_state is loop_mod.AudioTurnState.IDLE

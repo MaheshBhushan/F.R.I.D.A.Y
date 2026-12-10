@@ -65,9 +65,13 @@ def tripwire_registry(*names: str) -> dict:
 
 
 def test_every_declared_tool_has_a_tier():
+    from friday.tools import clis
+
     for spec in TOOL_SPECS:
         assert spec["name"] in permissions.RISK, spec["name"]
-    assert set(TOOLS) == set(permissions.RISK)
+    # Dispatchers have a tier but no implementation: `execute` resolves them
+    # to the CLI they name before anything runs.
+    assert set(TOOLS) | clis.DISPATCHERS == set(permissions.RISK)
 
 
 def test_unrecognised_tool_defaults_to_destructive():
