@@ -52,6 +52,69 @@ WARMUP_CHUNKS = 15
 # must be one openwakeword can resolve, or Model() raises at construction.
 _MODEL_ENV = "FRIDAY_WAKE_MODEL"
 
+# Two false-accept filters, both from openWakeWord's own recommendations
+# (README, "Noise Suppression and Voice Activity Detection" and "Threshold
+# Scores"): run the bundled Silero VAD as a gate so a prediction only counts
+# while speech is present, and require the prediction to hold for consecutive
+# frames so one noisy frame cannot open a turn. Both are env-tunable because
+# the right values depend on the room, and both log at wake-init so a report of
+# "it fires at the TV" or "it ignores me" has a number to look at.
+_VAD_ENV = "FRIDAY_WAKE_VAD"        # 0 disables the gate
+_HITS_ENV = "FRIDAY_WAKE_HITS"      # consecutive frames above threshold
+_SPEEX_ENV = "FRIDAY_WAKE_SPEEX"    # 1 forces on, 0 forces off
+DEFAULT_VAD = 0.5
+DEFAULT_MIN_HITS = 2
+
+
+def _env_float(name: str, fallback: float, *, low: float, high: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else fallback
+    except ValueError:
+        return fallback
+    return max(low, min(high, value))
+
+
+def _env_int(name: str, given: int | None, fallback: int, *, low: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if given is not None:
+        return max(low, given)
+    try:
+        return max(low, int(raw)) if raw else fallback
+    except ValueError:
+        return fallback
+
+
+def _model_options(vad_threshold: float | None, speex: bool | None) -> dict:
+    """Model() kwargs for the two false-accept filters.
+
+    VAD is on by default. Speex noise suppression needs the `speexdsp_ns`
+    wheel and stays off unless it imports *or* the user forces it: forcing it
+    without the wheel should fail loudly at construction rather than quietly
+    turning itself off.
+    """
+    options: dict[str, float | bool] = {}
+    vad = (
+        _env_float(_VAD_ENV, DEFAULT_VAD, low=0.0, high=1.0)
+        if vad_threshold is None
+        else vad_threshold
+    )
+    if vad > 0:
+        options["vad_threshold"] = vad
+    if speex is None:
+        speex = os.environ.get(_SPEEX_ENV, "").strip() == "1" or _speex_available()
+    if speex:
+        options["enable_speex_noise_suppression"] = True
+    return options
+
+
+def _speex_available() -> bool:
+    try:
+        import speexdsp_ns  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
 
 # Locally trained models live here, inside the package, so they ship and get
 # version-controlled with the code that depends on them. openwakeword resolves
@@ -151,21 +214,30 @@ class WakeWordDetector:
         preroll_chunks: int = PREROLL_CHUNKS,
         inference_framework: str = "onnx",
         warmup_chunks: int = WARMUP_CHUNKS,
+        vad_threshold: float | None = None,
+        min_hits: int | None = None,
+        speex: bool | None = None,
     ) -> None:
         model_names = tuple(model_names or default_models())
         self.threshold = threshold
         self.warmup_chunks = warmup_chunks
         self.model_names = model_names
+        self.min_hits = _env_int(_HITS_ENV, min_hits, DEFAULT_MIN_HITS, low=1)
+        self._hits = 0
         # Warmup starts already satisfied. It is a property of a live capture
         # stream, not of the detector, so file-fed callers (tests, run_bench,
         # --file) stay exact and a wake word in the first 1.2s still fires.
         # `begin_stream()` is what arms it.
         self._fed = warmup_chunks
+        options = _model_options(vad_threshold, speex)
+        self.vad_threshold = options.get("vad_threshold", 0.0)
+        self.speex = bool(options.get("enable_speex_noise_suppression"))
         self._model = Model(wakeword_models=list(resolve_models(model_names)),
-                            inference_framework=inference_framework)
+                            inference_framework=inference_framework, **options)
         self._shrink_raw_buffer()
         events.emit("wake-init", models=",".join(self.model_names),
-                    threshold=threshold, warmup=warmup_chunks)
+                    threshold=threshold, warmup=warmup_chunks,
+                    vad=self.vad_threshold, hits=self.min_hits, speex=self.speex)
         self._ring: deque[bytes] = deque(maxlen=preroll_chunks)
         self._active_live: asyncio.Queue[bytes | None] | None = None
 
@@ -195,6 +267,7 @@ class WakeWordDetector:
     def begin_stream(self) -> None:
         """Arm warmup for a newly opened capture stream. Call once per stream."""
         self._fed = 0
+        self._hits = 0
         self._ring.clear()
 
     def feed_chunk(self, chunk: bytes, span: TurnSpan | None = None) -> WakeDetection | None:
@@ -243,8 +316,14 @@ class WakeWordDetector:
                 # while a flat 0.0 means the word being spoken is not the word
                 # the model was trained on.
                 events.debug("wake-score", model=top, score=float(peak))
+        hit = False
         for name, score in scores.items():
             if score >= self.threshold:
+                hit = True
+                self._hits += 1
+                if self._hits < self.min_hits:
+                    continue
+                self._hits = 0
                 if span is not None:
                     span.mark("speech_started")
                 preroll = b"".join(self._ring)
@@ -263,6 +342,10 @@ class WakeWordDetector:
                     preroll_seconds=(len(preroll) // 2) / SAMPLE_RATE,
                     live=live,
                 )
+        # A frame under threshold breaks the run; the debounce counts a
+        # *consecutive* stretch, not two hits anywhere.
+        if not hit:
+            self._hits = 0
         return None
 
     def end_handoff(self, live: asyncio.Queue[bytes | None] | None = None) -> None:

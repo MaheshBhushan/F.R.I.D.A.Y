@@ -168,8 +168,14 @@ def send_keys(session: str, text: str, enter: bool = True) -> None:
     if _tmux(args).returncode != 0:
         raise RuntimeError(f"send-keys failed for {session!r}")
     if enter:
-        if _tmux(["send-keys", "-t", session, "Enter"]).returncode != 0:
-            raise RuntimeError(f"send Enter failed for {session!r}")
+        send_key(session, "Enter")
+
+
+def send_key(session: str, key: str) -> None:
+    """Send one tmux key *name* (Enter, Down, Escape, C-c)."""
+    _require_owned(session)
+    if _tmux(["send-keys", "-t", session, key]).returncode != 0:
+        raise RuntimeError(f"send {key} failed for {session!r}")
 
 
 def stop(session: str) -> None:

@@ -42,7 +42,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from friday import brain, music, router
+from friday import brain, delegate, music, router
 from friday.audio import (
     AudioCaptureService,
     AudioResourceManager,
@@ -50,7 +50,7 @@ from friday.audio import (
     MicState,
 )
 from friday.core import events
-from friday.core.spans import DEFAULT_SPANS_PATH, TurnSpan
+from friday.core.spans import DEFAULT_SPANS_PATH, TurnSpan, start_turn
 from friday.router import Tier
 from friday.tiers import state_query
 from friday.voice import ack as ack_mod
@@ -132,6 +132,11 @@ class _Prefetch:
 
     def cancel(self) -> None:
         self._task.cancel()
+
+
+async def _one_token(text: str) -> Any:
+    """Token stream from a finished sentence, for `_speak_stream`."""
+    yield text
 
 
 @dataclass
@@ -221,6 +226,10 @@ class VoiceLoop:
         # This voice turn's "pause the music while we talk" step; its result
         # says whether the music was playing (and so must be resumed).
         self._duck_task: asyncio.Task | None = None
+        # Announcements for coding-agent sessions this loop started. Held so a
+        # session finishing after the turn closed is neither collected nor
+        # double-spoken.
+        self._delegate_tasks: set[asyncio.Task] = set()
 
     # -- audio in ---------------------------------------------------------
 
@@ -762,6 +771,12 @@ class VoiceLoop:
     async def _do_reasoning(self, transcript: str, span: TurnSpan, turn: Turn) -> None:
         if self._llm is None:
             return
+        # Real work goes to a coding agent instead of being answered in one
+        # breath by the voice model (`FRIDAY_DELEGATE=0` turns this off). A
+        # spawn failure falls through to the model rather than dying here.
+        delegation = delegate.plan(transcript)
+        if delegation is not None and await self._do_delegate(delegation, span, turn):
+            return
         # Ack first so TTFT is covered by a voice, not silence.
         ack_task = asyncio.create_task(self._play(ACK_REASONING, span))
         result = brain.TurnResult()
@@ -788,6 +803,71 @@ class VoiceLoop:
             turn.reply = result.text
             if any(not o.is_error and music.holds(o.name, o.arguments) for o in result.outcomes):
                 turn.music_hold = True
+
+    async def _do_delegate(
+        self, delegation: delegate.Delegation, span: TurnSpan, turn: Turn
+    ) -> bool:
+        """Start the agent and say so. False means fall back to the model."""
+        ack_task = asyncio.create_task(self._play(ACK_REASONING, span))
+        try:
+            session = await asyncio.to_thread(delegate.spawn, delegation)
+        except Exception as exc:  # noqa: BLE001 - any spawn failure falls back
+            events.emit("delegate", "spawn failed", agent=delegation.agent,
+                        cwd=delegation.cwd, error=f"{type(exc).__name__}: {exc}")
+            if not ack_task.done():
+                ack_task.cancel()
+            return False
+
+        label = Path(delegation.cwd).name
+        line = f"Started a {delegation.agent} session on {label}."
+        turn.reply = line
+        turn.tier = Tier.REASONING.value
+        events.emit("delegate", "spawned", agent=delegation.agent, session=session,
+                    cwd=delegation.cwd, why=delegation.reason)
+        with contextlib.suppress(Exception):
+            if self._memory is not None:
+                self._memory.record(
+                    f"delegated to {delegation.agent} in {delegation.cwd}: {delegation.task}",
+                    kind="episodic",
+                    project=label,
+                    importance=0.6,
+                )
+        try:
+            await self._speak_stream(_one_token(line), span, turn, ack_task)
+        finally:
+            if not ack_task.done():
+                ack_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ack_task
+        task = asyncio.create_task(self._announce(session, delegation))
+        self._delegate_tasks.add(task)
+        task.add_done_callback(self._delegate_tasks.discard)
+        return True
+
+    async def _announce(self, session: str, delegation: delegate.Delegation) -> None:
+        """Speak the outcome when the session settles, on its own span."""
+        result = await delegate.wait_settled(session)
+        line = delegate.summary(result)
+        with contextlib.suppress(Exception):
+            if self._memory is not None:
+                self._memory.record(
+                    f"{delegation.agent} session on {Path(delegation.cwd).name}: {line}",
+                    kind="episodic",
+                    project=Path(delegation.cwd).name,
+                    importance=0.7,
+                )
+        if self._speak_enabled and self.audio_state is not AudioTurnState.IDLE:
+            # Do not talk over the user; the answer is worth a second of slack.
+            for _ in range(40):
+                if self.audio_state is AudioTurnState.IDLE:
+                    break
+                await asyncio.sleep(0.5)
+        span = start_turn("delegate")
+        with contextlib.suppress(Exception):
+            turn = Turn(turn_id=span.turn_id)
+            await self._say_text(line, span, turn)
+        with contextlib.suppress(Exception):
+            span.write()
 
     # -- audio out --------------------------------------------------------
 

@@ -232,6 +232,36 @@ You do not have to say a tool's name. Three things route on their own:
 Generated entries default to `machine_modifying`; a wrong `read_only` runs
 something unattended, a wrong `machine_modifying` only asks.
 
+## Delegating real work
+
+A request that reads like a coding job starts a Claude Code or OMP session in
+the matching checkout and reports back, instead of being answered in one spoken
+paragraph. `src/friday/delegate.py` decides before the model is called:
+an agent name ("with claude", "hand this to omp") or a delegate phrase is
+enough on its own, otherwise a work verb (fix, refactor, debug, migrate, write
+tests, review …) must also name a known checkout. Lookups ("how much disk") stay
+with the model.
+
+Checkouts live in `~/.friday/projects.toml`:
+
+```toml
+[vektordb]
+path = "/run/media/maheshk/New Volume/MK-solutions/vektordb"
+words = ["vektordb", "hnsw", "vector db"]
+```
+
+- `words` are what a spoken request says instead of the project name.
+- "delegate this to claude" with no project continues in the last checkout used,
+  then in FRIDAY's own.
+- The agent starts with approval prompts off (`--dangerously-skip-permissions`,
+  `omp --auto-approve`) because nobody can click a tmux pane. `FRIDAY_DELEGATE_SAFE=1`
+  drops the flag and leaves the prompts.
+- First-run dialogs (trust this folder, use the environment API key) are answered
+  on spawn, and a dialog that appears after the work is accepted while the
+  outcome is awaited. When the session settles, FRIDAY says what happened on its
+  own span, so a finished task is announced even though the turn is long over.
+- `FRIDAY_DELEGATE=0` turns the routing off; the tools stay callable by hand.
+
 ## Memory
 
 `src/friday/memory.py` is SQLite with FTS5. Three tools let the model use it
@@ -249,8 +279,32 @@ rows into one `semantic` summary and marks the raw rows superseded (kept, not
 deleted, and no longer retrieved). Run it by hand with
 `.venv/bin/python -m friday.scripts.consolidate_memory --dry-run`.
 
-### YouTube Music (`ytmx`)
+## Wake word accuracy
 
+openWakeWord ships no "friday" model, so `FRIDAY_WAKE_MODEL` decides what is
+heard (`hey_friday` works only with a model named that in `src/friday/models/`;
+otherwise use `alexa` or `hey_jarvis`). Two false-accept filters run by default,
+both from openWakeWord's own recommendations:
+
+- the bundled Silero VAD must also score the frame above `FRIDAY_WAKE_VAD`, so a
+  television or a fan cannot open a turn on its own;
+- the prediction must hold for `FRIDAY_WAKE_HITS` consecutive 80 ms frames.
+
+Speex noise suppression is used automatically when `speexdsp_ns` is installed
+(`pip install` of the pre-built wheel from the openWakeWord v0.1.1 release assets
+plus the `libspeexdsp` system package), and can be forced with
+`FRIDAY_WAKE_SPEEX=1`. `friday hear` prints live level and score; a steady score
+around 0.3–0.5 means the word is heard but under threshold, a flat zero means the
+spoken word is not the model's. Re-tuning of `FRIDAY_WAKE_MODEL`,
+`FRIDAY_WAKE_HITS` and the threshold should be measured with that probe rather
+than guessed.
+
+A custom "hey friday" model, and the training pipeline behind it, are the next
+step: see `docs/microwakeword_integration_plan.md` for the microWakeWord path
+(Piper synthetic data, TensorFlow 2.18, CPU training) and the openWakeWord
+colab alternative.
+
+### YouTube Music (`ytmx`)
 A `[ytmx]` table also turns on these music features:
 
 - A wake word pauses the song while you talk and FRIDAY answers, then resumes it. A song in the microphone garbles short commands ("pause the music" became "spouse a music").
@@ -325,6 +379,13 @@ deploy/          systemd user-service template
 | `FRIDAY_CLIS` | Your CLI tool config | `~/.friday/clis.toml` |
 | `FRIDAY_MEMORY_DB` | Long-term memory SQLite file | `~/.friday/memory.db` |
 | `FRIDAY_SCREENSHOT` | Allow the `screenshot` tool to send the display to the reasoning model for "what am I looking at" turns (`1`/`0`) | `1` |
+| `FRIDAY_WAKE_VAD` | Silero VAD score a frame must also reach for a wake prediction to count; `0` disables the gate | `0.5` |
+| `FRIDAY_WAKE_HITS` | Consecutive frames above threshold before a wake fires | `2` |
+| `FRIDAY_WAKE_SPEEX` | Force Speex noise suppression (`1`); it is on automatically when `speexdsp_ns` is installed | auto |
+| `FRIDAY_DELEGATE` | Route work-like requests to a coding agent (`0` disables) | `1` |
+| `FRIDAY_DELEGATE_AGENT` | Agent used when the request names none | `claude` |
+| `FRIDAY_DELEGATE_SAFE` | Keep the agents' own approval prompts instead of bypassing them | unset |
+| `FRIDAY_PROJECTS` | Checkout map for delegation | `~/.friday/projects.toml` |
 | `FRIDAY_VAD_PAUSE_MS` | Local silence before entering possible-end state | `400` |
 | `FRIDAY_ENDPOINT_FAST_MS` | Total silence fallback for short complete commands | `650` |
 | `FRIDAY_ENDPOINT_PATIENT_MS` | Total silence fallback for long or incomplete speech | `1800` |

@@ -107,3 +107,64 @@ def test_raw_buffer_is_right_sized():
     # Must still comfortably exceed the widest slice openwakeword takes
     # (n_samples + 160*3 for an 80ms frame), or we would corrupt detection.
     assert buffer.maxlen > 1280 + 160 * 3
+
+
+# ------------------------------------- false-accept filters (VAD + debounce)
+
+def test_vad_gate_is_on_by_default_and_can_be_disabled_by_env(monkeypatch):
+    monkeypatch.delenv("FRIDAY_WAKE_VAD", raising=False)
+    assert wake._model_options(None, None)["vad_threshold"] == wake.DEFAULT_VAD
+    monkeypatch.setenv("FRIDAY_WAKE_VAD", "0")
+    assert "vad_threshold" not in wake._model_options(None, None)
+
+
+def test_explicit_arguments_beat_the_env(monkeypatch):
+    monkeypatch.setenv("FRIDAY_WAKE_VAD", "0")
+    assert wake._model_options(0.8, None)["vad_threshold"] == 0.8
+
+
+def test_speex_stays_off_without_the_wheel(monkeypatch):
+    monkeypatch.delenv("FRIDAY_WAKE_SPEEX", raising=False)
+    monkeypatch.setattr(wake, "_speex_available", lambda: False)
+    assert "enable_speex_noise_suppression" not in wake._model_options(None, None)
+    monkeypatch.setenv("FRIDAY_WAKE_SPEEX", "1")
+    assert wake._model_options(None, None)["enable_speex_noise_suppression"] is True
+
+
+def test_hits_env_is_clamped_to_at_least_one(monkeypatch):
+    monkeypatch.setenv("FRIDAY_WAKE_HITS", "0")
+    detector = wake.WakeWordDetector()
+    assert detector.min_hits == 1
+    monkeypatch.setenv("FRIDAY_WAKE_HITS", "3")
+    assert wake.WakeWordDetector().min_hits == 3
+
+
+class _Scripted:
+    """Model stand-in: one score per predicted frame."""
+
+    preprocessor = None
+
+    def __init__(self, scores: list[float]) -> None:
+        self.scores = scores
+
+    def predict(self, frame):  # noqa: ARG002 - frame size is irrelevant here
+        return {"alexa": self.scores.pop(0) if self.scores else 0.0}
+
+
+def _detector(scores: list[float], min_hits: int) -> wake.WakeWordDetector:
+    detector = wake.WakeWordDetector(min_hits=min_hits, vad_threshold=0)
+    detector._model = _Scripted(scores)
+    detector.warmup_chunks = 0
+    return detector
+
+
+def test_a_single_high_frame_does_not_fire_at_two_hits():
+    detector = _detector([0.9, 0.2, 0.9, 0.9], min_hits=2)
+    fired = [bool(detector.detect_chunk(b"\0" * wake.CHUNK_SAMPLES * 2)) for _ in range(4)]
+    # frame 0: hit 1, frame 1: miss-reset, frame 2: hit 1, frame 3: hit 2 -> fires
+    assert fired == [False, False, False, True]
+
+
+def test_one_hit_still_fires_on_the_first_high_frame():
+    detector = _detector([0.9], min_hits=1)
+    assert detector.detect_chunk(b"\0" * wake.CHUNK_SAMPLES * 2) is not None
