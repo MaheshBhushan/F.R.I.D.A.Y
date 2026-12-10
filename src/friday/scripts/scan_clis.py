@@ -51,6 +51,12 @@ nmcli pactl wpctl playerctl notify-send xdg-open open gio ffmpeg convert magick
 friday
 """.split())
 
+# GUI launchers, only reached by a `--dir /usr/bin` scan: `steam --help` boots
+# the whole pressure-vessel runtime and puts a zenity error dialog on screen
+# when the container cannot open X. Their `.desktop` entries already reach them
+# through `open_app`.
+SKIP_GUI = frozenset("steam steam_msg.sh")
+
 # Backup copies, shell fragments and lock files in a bin dir.
 _SKIP_SUFFIX = (".sh", ".lock")
 
@@ -58,6 +64,7 @@ _SKIP_SUFFIX = (".sh", ".lock")
 def _skip_name(name: str) -> bool:
     return (
         name in SKIP
+        or name in SKIP_GUI
         or name.startswith("__")
         or name.startswith(".")
         or name.endswith(_SKIP_SUFFIX)
