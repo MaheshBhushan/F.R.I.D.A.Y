@@ -14,6 +14,7 @@ import itertools
 import os
 import wave
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -28,8 +29,13 @@ PHRASES = {"friday": "friday", "hey_friday": "hey friday"}
 SAY_TIMES = 10
 PHRASE_SECONDS = 35.0
 BACKGROUND_SECONDS = 120.0
-GRID = tuple(round(x, 2) for x in np.arange(0.05, 0.96, 0.05))
+# The models were trained for 0.5. Below 0.3, a few minutes of background
+# cannot show the false-wake rate: measured on this mic, the background
+# scored 0.00 everywhere, so the search picked 0.05.
+GRID = tuple(round(x, 2) for x in np.arange(0.3, 0.96, 0.05))
 HITS = (1, 2, 3)
+# 0 turns the gate off. The daemon's default is 0.5.
+VAD_GRID = (0.0, 0.2, 0.35, 0.5)
 # Scores lag speech: the feature window is about a second wide.
 SCORE_LAG_FRAMES = 13
 FRAME_SECONDS = wake.CHUNK_SAMPLES / wake.SAMPLE_RATE
@@ -55,39 +61,74 @@ def record(path: Path, seconds: float) -> None:
 
 @dataclass
 class Clip:
-    """Per-frame scores of one recording: `scores[model]` and RMS `levels`."""
+    """One recording, scored once and filtered many times.
 
-    scores: dict[str, np.ndarray]
-    levels: np.ndarray
+    `scores[speex][model]` are the raw per-frame model scores with Speex off
+    or on, `vad[speex]` the gate score openWakeWord compares with
+    `vad_threshold` for each frame, and `levels` the RMS input level.
+    """
+
+    scores: dict[bool, dict[str, np.ndarray]]
+    vad: dict[bool, np.ndarray]
+
+    @cached_property
+    def windows(self) -> list[tuple[int, int]]:
+        return utterances(self.vad[False])
+
+    @property
+    def seconds(self) -> float:
+        return self.vad[False].size * FRAME_SECONDS
+
+    def gated(self, speex: bool, vad: float) -> dict[str, np.ndarray]:
+        """Scores as the daemon sees them: a frame without speech scores 0."""
+        raw = self.scores[speex]
+        if vad <= 0:
+            return raw
+        keep = self.vad[speex] >= vad
+        return {n: np.where(keep, s, 0.0) for n, s in raw.items()}
 
 
 def score_clip(path: Path, models: tuple[str, ...]) -> Clip:
-    """Replay a recording through a fresh detector built as the daemon builds it."""
-    detector = wake.WakeWordDetector(threshold=0.5, model_names=models)
-    rows: list[dict[str, float]] = []
-    levels = []
-    for i, chunk in enumerate(wake._iter_wav_chunks(path)):
-        frame = np.frombuffer(chunk, dtype=np.int16)
-        predicted = detector._model.predict(frame)
-        if i < wake.WARMUP_CHUNKS:
-            continue
-        rows.append(predicted)
-        levels.append(float(np.sqrt(np.mean(frame.astype(np.float32) ** 2))))
-    names = list(rows[0]) if rows else []
-    return Clip({n: np.array([r[n] for r in rows]) for n in names}, np.array(levels))
+    """Replay a recording through the daemon's models, with Speex off and on.
+
+    openWakeWord stores each raw score in `prediction_buffer` before its VAD
+    gate zeroes the returned one, and the gate reads VAD frames 4-6 back. Both
+    are kept, so one pass per Speex setting covers every VAD threshold.
+    """
+    from openwakeword.model import Model
+
+    chunks = wake._iter_wav_chunks(path)
+    cut = wake.WARMUP_CHUNKS
+    scores: dict[bool, dict[str, np.ndarray]] = {}
+    vad: dict[bool, np.ndarray] = {}
+    for speex in (False, True) if wake._speex_available() else (False,):
+        model = Model(wakeword_models=list(wake.resolve_models(models)),
+                      inference_framework="onnx", vad_threshold=1.0,
+                      enable_speex_noise_suppression=speex)
+        rows, gate = [], []
+        for chunk in chunks:
+            model.predict(np.frombuffer(chunk, dtype=np.int16))
+            rows.append({n: buf[-1] for n, buf in model.prediction_buffer.items()})
+            recent = list(model.vad.prediction_buffer)[-7:-4]
+            gate.append(max(recent) if recent else 0.0)
+        scores[speex] = {n: np.array([r[n] for r in rows[cut:]]) for n in rows[0]} if rows else {}
+        vad[speex] = np.array(gate[cut:])
+    return Clip(scores, vad)
 
 
-def utterances(levels: np.ndarray) -> list[tuple[int, int]]:
+# Silero's speech score. A level threshold missed half of a quiet speaker's
+# phrases; the VAD found every one.
+SPEECH_VAD = 0.5
+
+
+def utterances(speech: np.ndarray) -> list[tuple[int, int]]:
     """Frame windows of each spoken phrase, extended by the score lag.
 
-    Speech is any frame well above the room's floor; runs closer than 0.4 s
-    join, and a window never reaches into the next phrase.
+    `speech` is the per-frame VAD gate score. Runs closer than 0.4 s join, and
+    a window never reaches into the next phrase.
     """
-    if not levels.size:
-        return []
-    loud = levels > max(4 * float(np.percentile(levels, 20)), 300.0)
     runs: list[list[int]] = []
-    for i in np.flatnonzero(loud):
+    for i in np.flatnonzero(speech >= SPEECH_VAD):
         if runs and i - runs[-1][1] <= 5:
             runs[-1][1] = int(i)
         else:
@@ -95,7 +136,7 @@ def utterances(levels: np.ndarray) -> list[tuple[int, int]]:
     runs = [r for r in runs if r[1] - r[0] >= 1]
     windows = []
     for k, (start, end) in enumerate(runs):
-        stop = min(end + SCORE_LAG_FRAMES, runs[k + 1][0] if k + 1 < len(runs) else len(levels))
+        stop = min(end + SCORE_LAG_FRAMES, runs[k + 1][0] if k + 1 < len(runs) else speech.size)
         windows.append((start, stop))
     return windows
 
@@ -117,59 +158,61 @@ def _events(fired: np.ndarray) -> int:
 class Setting:
     thresholds: dict[str, float]
     hits: int
-    caught: int
-    total: int
-    false_wakes: int
-    margin: float
+    vad: float
+    speex: bool
+    caught: int = 0
+    total: int = 0
+    false_wakes: int = 0
+    margin: float = 0.0
 
     def env(self) -> dict[str, str]:
         return {
             wake.THRESHOLD_ENV: ",".join(f"{n}={t:g}" for n, t in self.thresholds.items()),
             "FRIDAY_WAKE_HITS": str(self.hits),
+            "FRIDAY_WAKE_VAD": f"{self.vad:g}",
+            "FRIDAY_WAKE_SPEEX": "1" if self.speex else "0",
         }
 
 
-def evaluate(phrases: list[Clip], background: Clip, thresholds: dict[str, float],
-             hits: int) -> Setting:
-    """How a setting does on the recordings: caught phrases, background wakes."""
-    names = list(thresholds)
-    t = np.array([thresholds[n] for n in names])[:, None]
-
-    def fired(clip: Clip) -> np.ndarray:
-        matrix = np.stack([clip.scores[n] for n in names])
-        return _fires((matrix >= t).any(axis=0), hits)
-
+def evaluate(phrases: list[Clip], background: Clip, setting: Setting) -> Setting:
+    """Score `setting` on the recordings: phrases caught, background wakes."""
+    names = list(setting.thresholds)
+    t = np.array([setting.thresholds[n] for n in names])[:, None]
     caught = total = 0
     pos_margin = np.inf
     for clip in phrases:
-        on = fired(clip)
-        for start, stop in utterances(clip.levels):
+        scores = clip.gated(setting.speex, setting.vad)
+        on = _fires((np.stack([scores[n] for n in names]) >= t).any(axis=0), setting.hits)
+        for start, stop in clip.windows:
             total += 1
             if on[start:stop].any():
                 caught += 1
-                peak = max(float(clip.scores[n][start:stop].max()) - thresholds[n] for n in names)
-                pos_margin = min(pos_margin, peak)
-    neg_margin = min(thresholds[n] - float(background.scores[n].max(initial=0.0)) for n in names)
-    return Setting(dict(thresholds), hits, caught, total, _events(fired(background)),
-                   float(min(pos_margin, neg_margin)))
+                pos_margin = min(pos_margin, max(
+                    float(scores[n][start:stop].max()) - setting.thresholds[n] for n in names))
+    noise = background.gated(setting.speex, setting.vad)
+    wakes = _events(_fires((np.stack([noise[n] for n in names]) >= t).any(axis=0), setting.hits))
+    neg_margin = min(setting.thresholds[n] - float(noise[n].max(initial=0.0)) for n in names)
+    return Setting(dict(setting.thresholds), setting.hits, setting.vad, setting.speex,
+                   caught, total, wakes, float(min(pos_margin, neg_margin)))
 
 
-def search(phrases: list[Clip], background: Clip, current_hits: int) -> Setting:
+def search(phrases: list[Clip], background: Clip, current: Setting) -> Setting:
     """Zero background wakes first, then most phrases caught, then margin.
 
-    Ties keep the current debounce, so a retune never changes more than the
-    recordings ask for.
+    Remaining ties prefer stronger filters (they guard against noise the
+    recording did not contain), then the current debounce.
     """
-    names = list(background.scores)
+    names = list(background.scores[False])
     best: Setting | None = None
     best_key = None
-    for hits in HITS:
+    for speex, vad, hits in itertools.product(background.scores, VAD_GRID, HITS):
         for combo in itertools.product(GRID, repeat=len(names)):
-            setting = evaluate(phrases, background, dict(zip(names, combo, strict=True)), hits)
-            key = (-setting.false_wakes, setting.caught, round(setting.margin, 2),
-                   hits == current_hits)
+            trial = Setting(dict(zip(names, combo, strict=True)), hits, vad, speex)
+            result = evaluate(phrases, background, trial)
+            key = (-result.false_wakes, result.caught, round(result.margin, 2),
+                   vad, speex, hits == current.hits)
             if best_key is None or key > best_key:
-                best, best_key = setting, key
+                best, best_key = result, key
     assert best is not None
     return best
 

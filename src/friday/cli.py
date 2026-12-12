@@ -429,23 +429,26 @@ def cmd_tune_wake(args: argparse.Namespace) -> int:
     phrases = [wake_tune.score_clip(p, models) for p in phrase_files]
     noise = wake_tune.score_clip(background, models)
     for path, clip in zip(phrase_files, phrases, strict=True):
-        found = len(wake_tune.utterances(clip.levels))
+        found = len(clip.windows)
         note = "" if found == wake_tune.SAY_TIMES else f" (asked for {wake_tune.SAY_TIMES})"
         print(f"{path.name}: {found} phrases found{note}")
-    minutes = noise.levels.size * wake_tune.FRAME_SECONDS / 60
-    print(f"background.wav: {minutes:.1f} min; loudest model score "
-          + ", ".join(f"{n} {s.max(initial=0.0):.2f}" for n, s in noise.scores.items()))
+    print(f"background.wav: {noise.seconds / 60:.1f} min; loudest model score "
+          + ", ".join(f"{n} {s.max(initial=0.0):.2f}" for n, s in noise.scores[False].items()))
 
     default, per_model = wake.thresholds_from_env(wake.DEFAULT_THRESHOLD)
-    hits = wake._env_int("FRIDAY_WAKE_HITS", wake.DEFAULT_MIN_HITS, low=1)
-    current = wake_tune.evaluate(
-        phrases, noise, {n: per_model.get(n, default) for n in noise.scores}, hits)
-    best = wake_tune.search(phrases, noise, hits)
+    options = wake._model_options(None, None)
+    current = wake_tune.evaluate(phrases, noise, wake_tune.Setting(
+        {n: per_model.get(n, default) for n in noise.scores[False]},
+        wake._env_int("FRIDAY_WAKE_HITS", wake.DEFAULT_MIN_HITS, low=1),
+        float(options.get("vad_threshold", 0.0)),
+        bool(options.get("enable_speex_noise_suppression")),
+    ))
+    best = wake_tune.search(phrases, noise, current)
     print()
     for label, s in (("current", current), ("tuned", best)):
-        print(f"{label:>8}: {s.env()[wake.THRESHOLD_ENV]}  hits={s.hits}  "
-              f"caught {s.caught}/{s.total}  background wakes {s.false_wakes}  "
-              f"margin {s.margin:+.2f}")
+        print(f"{label:>8}: {s.env()[wake.THRESHOLD_ENV]}  hits={s.hits}  vad={s.vad:g}  "
+              f"speex={'on' if s.speex else 'off'}  caught {s.caught}/{s.total}  "
+              f"background wakes {s.false_wakes}  margin {s.margin:+.2f}")
     if not args.apply:
         print("\nwrite it with: friday tune-wake analyze --apply")
         return 0
