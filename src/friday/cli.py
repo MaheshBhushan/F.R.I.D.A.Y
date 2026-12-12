@@ -350,6 +350,29 @@ def cmd_reap(args: argparse.Namespace) -> int:
     return 0
 
 
+def _wake_env() -> None:
+    """Give a wake diagnostic the daemon's wake settings.
+
+    The daemon reads FRIDAY_WAKE_* from ~/.friday/env and from its unit's
+    Environment= (where FRIDAY_WAKE_MODEL lives), the unit winning. Without
+    this, `hear` tested `alexa` while she listened for `friday`.
+    """
+    from friday.core.env import load_env_file
+
+    values = load_env_file()
+    try:
+        unit = subprocess.run(
+            ["systemctl", "--user", "show", "friday", "-p", "Environment", "--value"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        unit = ""
+    values.update(item.partition("=")[::2] for item in unit.split())
+    for key, value in values.items():
+        if key.startswith("FRIDAY_WAKE_"):
+            os.environ.setdefault(key, value)
+
+
 def cmd_hear(args: argparse.Namespace) -> int:
     """Live mic probe. Runs in this process, not the daemon's."""
     from friday.voice import wake
@@ -357,15 +380,79 @@ def cmd_hear(args: argparse.Namespace) -> int:
     # The probe prints its own report; the event log would interleave
     # wake-init and per-frame lines into the middle of the table.
     os.environ.setdefault("FRIDAY_LOG", "silent")
-    threshold = args.threshold if args.threshold is not None else wake.DEFAULT_THRESHOLD
+    _wake_env()
     try:
         models = tuple(args.model) if getattr(args, "model", None) else None
-        return asyncio.run(wake.probe(seconds=args.seconds, threshold=threshold, models=models))
+        return asyncio.run(wake.probe(seconds=args.seconds, threshold=args.threshold, models=models))
     except KeyboardInterrupt:
         return 0
     except Exception as exc:  # noqa: BLE001
         print(f"{_mark(False)} probe failed: {exc}", file=sys.stderr)
         return 1
+
+
+def cmd_tune_wake(args: argparse.Namespace) -> int:
+    """Record wake phrases and background, then fit thresholds to them."""
+    from friday.voice import wake, wake_tune
+
+    os.environ.setdefault("FRIDAY_LOG", "silent")
+    _wake_env()
+    folder = wake_tune.TUNE_DIR
+    if args.action == "record":
+        if args.what is None:
+            print(f"{_mark(False)} record what? friday, hey_friday or background", file=sys.stderr)
+            return 2
+        if daemon.status().running:
+            print(f"{_mark(False)} stop FRIDAY first, or she answers every phrase "
+                  "you record: friday stop", file=sys.stderr)
+            return 2
+        if args.what == "background":
+            seconds = args.seconds or wake_tune.BACKGROUND_SECONDS
+            print(f"Recording {seconds:.0f}s of ordinary background: talk, play music, "
+                  "type. Just do not say \"friday\".")
+        else:
+            seconds = args.seconds or wake_tune.PHRASE_SECONDS
+            print(f"Recording {seconds:.0f}s: say \"{wake_tune.PHRASES[args.what]}\" "
+                  f"{wake_tune.SAY_TIMES} times, about 3 seconds apart, as you normally would.")
+        path = folder / f"{args.what}.wav"
+        wake_tune.record(path, seconds)
+        print(f"{_mark(True)} saved {path}")
+        return 0
+
+    phrase_files = [folder / f"{n}.wav" for n in wake_tune.PHRASES if (folder / f"{n}.wav").exists()]
+    background = folder / "background.wav"
+    if not phrase_files or not background.exists():
+        print(f"{_mark(False)} record first: friday tune-wake record "
+              "friday|hey_friday|background", file=sys.stderr)
+        return 2
+    models = wake.default_models()
+    phrases = [wake_tune.score_clip(p, models) for p in phrase_files]
+    noise = wake_tune.score_clip(background, models)
+    for path, clip in zip(phrase_files, phrases, strict=True):
+        found = len(wake_tune.utterances(clip.levels))
+        note = "" if found == wake_tune.SAY_TIMES else f" (asked for {wake_tune.SAY_TIMES})"
+        print(f"{path.name}: {found} phrases found{note}")
+    minutes = noise.levels.size * wake_tune.FRAME_SECONDS / 60
+    print(f"background.wav: {minutes:.1f} min; loudest model score "
+          + ", ".join(f"{n} {s.max(initial=0.0):.2f}" for n, s in noise.scores.items()))
+
+    default, per_model = wake.thresholds_from_env(wake.DEFAULT_THRESHOLD)
+    hits = wake._env_int("FRIDAY_WAKE_HITS", wake.DEFAULT_MIN_HITS, low=1)
+    current = wake_tune.evaluate(
+        phrases, noise, {n: per_model.get(n, default) for n in noise.scores}, hits)
+    best = wake_tune.search(phrases, noise, hits)
+    print()
+    for label, s in (("current", current), ("tuned", best)):
+        print(f"{label:>8}: {s.env()[wake.THRESHOLD_ENV]}  hits={s.hits}  "
+              f"caught {s.caught}/{s.total}  background wakes {s.false_wakes}  "
+              f"margin {s.margin:+.2f}")
+    if not args.apply:
+        print("\nwrite it with: friday tune-wake analyze --apply")
+        return 0
+    wake_tune.write_env(best.env())
+    print(f"\n{_mark(True)} wrote {', '.join(best.env())} to ~/.friday/env; "
+          "restart FRIDAY to use it: friday restart")
+    return 0
 
 
 def cmd_endpoint_test(args: argparse.Namespace) -> int:
@@ -851,6 +938,13 @@ def build_parser() -> argparse.ArgumentParser:
         "a freshly trained model can be tried before install",
     )
     p.set_defaults(func=cmd_hear)
+
+    p = sub.add_parser("tune-wake", help="fit wake thresholds to your mic and room")
+    p.add_argument("action", choices=("record", "analyze"))
+    p.add_argument("what", nargs="?", choices=("friday", "hey_friday", "background"))
+    p.add_argument("--seconds", type=float, default=None)
+    p.add_argument("--apply", action="store_true", help="write the result to ~/.friday/env")
+    p.set_defaults(func=cmd_tune_wake)
 
     p = sub.add_parser("endpoint-test", help="diagnose one VAD/Flux turn without the LLM")
     p.set_defaults(func=cmd_endpoint_test)

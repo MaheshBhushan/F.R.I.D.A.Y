@@ -174,3 +174,38 @@ def test_a_single_high_frame_does_not_fire_at_two_hits():
 def test_one_hit_still_fires_on_the_first_high_frame():
     detector = _detector([0.9], min_hits=1)
     assert detector.detect_chunk(b"\0" * wake.CHUNK_SAMPLES * 2) is not None
+
+
+def test_threshold_env_takes_a_default_and_per_model_values(monkeypatch):
+    monkeypatch.setenv("FRIDAY_WAKE_THRESHOLD", "0.4, hey_friday=0.75, junk=x, friday=2")
+    assert wake.thresholds_from_env(0.5) == (0.4, {"hey_friday": 0.75, "friday": 0.99})
+    monkeypatch.delenv("FRIDAY_WAKE_THRESHOLD")
+    assert wake.thresholds_from_env(0.5) == (0.5, {})
+
+
+class _TwoModels:
+    preprocessor = None
+
+    def predict(self, frame):  # noqa: ARG002
+        return {"friday": 0.45, "hey_friday": 0.6}
+
+
+def test_each_model_is_held_to_its_own_threshold(monkeypatch):
+    monkeypatch.setenv("FRIDAY_WAKE_THRESHOLD", "friday=0.4,hey_friday=0.9")
+    detector = wake.WakeWordDetector(min_hits=1, vad_threshold=0)
+    detector._model = _TwoModels()
+    detector.warmup_chunks = 0
+    detection = detector.detect_chunk(b"\0" * wake.CHUNK_SAMPLES * 2)
+    # hey_friday scores higher but is under its own bar; friday is over its.
+    assert detection is not None and detection.model == "friday"
+    monkeypatch.setenv("FRIDAY_WAKE_THRESHOLD", "friday=0.5,hey_friday=0.9")
+    strict = wake.WakeWordDetector(min_hits=1, vad_threshold=0)
+    strict._model = _TwoModels()
+    strict.warmup_chunks = 0
+    assert strict.detect_chunk(b"\0" * wake.CHUNK_SAMPLES * 2) is None
+
+
+def test_an_explicit_threshold_beats_the_env(monkeypatch):
+    monkeypatch.setenv("FRIDAY_WAKE_THRESHOLD", "friday=0.2")
+    detector = wake.WakeWordDetector(threshold=0.7)
+    assert detector.threshold_for("friday") == 0.7

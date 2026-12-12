@@ -62,8 +62,32 @@ _MODEL_ENV = "FRIDAY_WAKE_MODEL"
 _VAD_ENV = "FRIDAY_WAKE_VAD"        # 0 disables the gate
 _HITS_ENV = "FRIDAY_WAKE_HITS"      # consecutive frames above threshold
 _SPEEX_ENV = "FRIDAY_WAKE_SPEEX"    # 1 forces on, 0 forces off
+# `0.45` for every model, or `friday=0.45,hey_friday=0.7`: models trained to
+# different quality need different cut-offs. `friday tune-wake` writes it.
+THRESHOLD_ENV = "FRIDAY_WAKE_THRESHOLD"
 DEFAULT_VAD = 0.5
 DEFAULT_MIN_HITS = 2
+
+
+def thresholds_from_env(fallback: float = 0.5) -> tuple[float, dict[str, float]]:
+    """(default, per-model) thresholds from FRIDAY_WAKE_THRESHOLD.
+
+    A bare number sets the default; `name=value` sets one model. Values are
+    clamped to (0, 1) and anything unparseable is skipped, as with the other
+    wake variables.
+    """
+    default, per_model = fallback, {}
+    for item in os.environ.get(THRESHOLD_ENV, "").split(","):
+        name, sep, raw = item.rpartition("=")
+        try:
+            value = max(0.01, min(0.99, float(raw)))
+        except ValueError:
+            continue
+        if sep:
+            per_model[name.strip()] = value
+        else:
+            default = value
+    return default, per_model
 
 
 def _env_float(name: str, fallback: float, *, low: float, high: float) -> float:
@@ -209,7 +233,7 @@ class WakeWordDetector:
     def __init__(
         self,
         model_names: tuple[str, ...] | None = None,
-        threshold: float = DEFAULT_THRESHOLD,
+        threshold: float | None = None,
         preroll_chunks: int = PREROLL_CHUNKS,
         inference_framework: str = "onnx",
         warmup_chunks: int = WARMUP_CHUNKS,
@@ -218,7 +242,10 @@ class WakeWordDetector:
         speex: bool | None = None,
     ) -> None:
         model_names = tuple(model_names or default_models())
-        self.threshold = threshold
+        # An explicit threshold applies to every model and beats the env.
+        self.threshold, self.thresholds = (
+            (threshold, {}) if threshold is not None else thresholds_from_env(DEFAULT_THRESHOLD)
+        )
         self.warmup_chunks = warmup_chunks
         self.model_names = model_names
         self.min_hits = (
@@ -238,8 +265,9 @@ class WakeWordDetector:
                             inference_framework=inference_framework, **options)
         self._shrink_raw_buffer()
         events.emit("wake-init", models=",".join(self.model_names),
-                    threshold=threshold, warmup=warmup_chunks,
-                    vad=self.vad_threshold, hits=self.min_hits, speex=self.speex)
+                    threshold=",".join(f"{n}={self.threshold_for(n)}" for n in model_names),
+                    warmup=warmup_chunks, vad=self.vad_threshold, hits=self.min_hits,
+                    speex=self.speex)
         self._ring: deque[bytes] = deque(maxlen=preroll_chunks)
         self._active_live: asyncio.Queue[bytes | None] | None = None
 
@@ -257,6 +285,9 @@ class WakeWordDetector:
                 pre.raw_data_buffer = deque(pre.raw_data_buffer, maxlen=keep)
         except Exception:  # noqa: BLE001
             pass
+
+    def threshold_for(self, model: str) -> float:
+        return self.thresholds.get(model, self.threshold)
 
     @property
     def ring_samples(self) -> int:
@@ -310,14 +341,20 @@ class WakeWordDetector:
         scores = self._model.predict(frame)
         if self._fed <= self.warmup_chunks:
             return None
-        name, score = max(scores.items(), key=lambda kv: kv[1]) if scores else ("", 0.0)
+        # The model nearest (or furthest over) its own threshold speaks for
+        # the frame, so a strict model's high score cannot mask a lenient
+        # model that actually fired.
+        name, score = (
+            max(scores.items(), key=lambda kv: kv[1] / self.threshold_for(kv[0]))
+            if scores else ("", 0.0)
+        )
         if score >= SCORE_LOG_FLOOR:
             # A near-miss is the whole diagnosis for "it does not hear me":
             # steady 0.3s mean the voice is landing but under threshold,
             # while a flat 0.0 means the word being spoken is not the word
             # the model was trained on.
             events.debug("wake-score", model=name, score=float(score))
-        if score < self.threshold:
+        if score < self.threshold_for(name):
             # A frame under threshold breaks the run: the debounce counts a
             # *consecutive* stretch of frames, not hits from several models.
             self._hits = 0
@@ -391,7 +428,7 @@ async def capture_loop(detector: WakeWordDetector, on_detection, span: TurnSpan 
         await manager.stop()
 
 
-async def probe(seconds: float = 20.0, threshold: float = DEFAULT_THRESHOLD,
+async def probe(seconds: float = 20.0, threshold: float | None = None,
                 models: tuple[str, ...] | None = None) -> int:
     """Live mic probe: print input level and wake score once a second.
 
@@ -418,7 +455,7 @@ async def probe(seconds: float = 20.0, threshold: float = DEFAULT_THRESHOLD,
     detector.begin_stream()
     print(f"source: {routing.source or 'default'}"
           f"{'  (degraded: ' + routing.reason + ')' if routing.degraded else ''}")
-    print(f"models: {', '.join(detector.model_names)}   threshold: {threshold}")
+    print(f"models: {', '.join(f'{n} ({detector.threshold_for(n)})' for n in detector.model_names)}")
     print(f"speak the wake word; {seconds:.0f}s\n")
     print(f"{'time':>5}  {'level':>6}  {'score':>6}  best-model")
 
@@ -453,29 +490,31 @@ async def probe(seconds: float = 20.0, threshold: float = DEFAULT_THRESHOLD,
                 top, score = max(scores.items(), key=lambda kv: kv[1])
                 score = float(score)
             warm = detector._fed > detector.warmup_chunks
+            fired = warm and score >= detector.threshold_for(top)
             win_level = max(win_level, level)
             peak_level = max(peak_level, level)
             win_n += 1
             if warm and score > win_score:
                 win_score, win_model = score, top
-            if warm and score >= threshold:
+            if fired:
                 fires += 1
             if warm and score > peak_score:
                 peak_score, peak_model = score, top
             if elapsed >= next_report:
                 bar = "#" * min(20, int(win_level / 400))
-                flag = "  <-- WAKE" if win_score >= threshold else ""
+                flag = "  <-- WAKE" if win_score >= detector.threshold_for(win_model) else ""
                 print(f"{elapsed:5.1f}  {win_level:6.0f}  {win_score:6.3f}  "
                       f"{win_model:<12} {bar}{flag}")
                 win_level, win_score, win_model, win_n = 0.0, 0.0, "-", 0
                 next_report = elapsed + 1.0
 
     print(f"\npeak score {peak_score:.3f} ({peak_model}), fires {fires}")
+    peak_threshold = detector.threshold_for(peak_model)
     if fires:
         print("verdict: wake detection works.")
-    elif peak_score >= threshold * 0.5:
-        print(f"verdict: heard but under threshold ({peak_score:.3f} < {threshold}). "
-              f"Speak closer, or lower it.")
+    elif peak_score >= peak_threshold * 0.5:
+        print(f"verdict: heard but under threshold ({peak_score:.3f} < {peak_threshold}). "
+              f"Speak closer, run `friday tune-wake`, or lower it.")
     elif peak_level < DEAD_STREAM_LEVEL:
         # A dead stream scores 0.0 exactly like a wrong word does, so it is
         # checked first -- blaming the phrase here sends the user off fixing

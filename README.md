@@ -321,11 +321,25 @@ both from openWakeWord's own recommendations:
 Speex noise suppression is used automatically when `speexdsp_ns` is installed
 (`pip install` of the pre-built wheel from the openWakeWord v0.1.1 release assets
 plus the `libspeexdsp` system package), and can be forced with
-`FRIDAY_WAKE_SPEEX=1`. `friday hear` prints live level and score; a steady score
-around 0.3–0.5 means the word is heard but under threshold, a flat zero means the
-spoken word is not the model's. Re-tuning of `FRIDAY_WAKE_MODEL`,
-`FRIDAY_WAKE_HITS` and the threshold should be measured with that probe rather
-than guessed.
+`FRIDAY_WAKE_SPEEX=1`. `friday hear` prints live level and score with the
+daemon's own wake settings; a steady score around 0.3–0.5 means the word is
+heard but under threshold, a flat zero means the spoken word is not the model's.
+
+`friday tune-wake` fits the thresholds to your mic and room. Stop FRIDAY, then:
+
+```bash
+friday tune-wake record friday        # say "friday" 10 times, 35 s
+friday tune-wake record hey_friday    # say "hey friday" 10 times, 35 s
+friday tune-wake record background    # 2 min of normal talk or music, no wake word
+friday tune-wake analyze              # compare current and tuned settings
+friday tune-wake analyze --apply      # write them to ~/.friday/env
+```
+
+It replays the recordings through the daemon's models, VAD and Speex. The
+tuned setting has zero wakes in the background and catches the most phrases.
+The result is `FRIDAY_WAKE_THRESHOLD` (one value per model, because the two
+models were trained to different quality) and `FRIDAY_WAKE_HITS`. The
+recordings stay in `~/.friday/wake-tune/`.
 
 A custom "hey friday" model, and the training pipeline behind it, are the next
 step: see `docs/microwakeword_integration_plan.md` for the microWakeWord path
@@ -409,6 +423,7 @@ deploy/          systemd user-service template
 | `FRIDAY_SCREENSHOT` | Allow the `screenshot` tool to send the display to the reasoning model for "what am I looking at" turns (`1`/`0`) | `1` |
 | `FRIDAY_WAKE_VAD` | Silero VAD score a frame must also reach for a wake prediction to count; `0` disables the gate | `0.5` |
 | `FRIDAY_WAKE_HITS` | Consecutive frames above threshold before a wake fires | `2` |
+| `FRIDAY_WAKE_THRESHOLD` | Wake score cut-off: `0.45` for every model, or `friday=0.45,hey_friday=0.7` per model; `friday tune-wake` writes it | `0.5` |
 | `FRIDAY_WAKE_SPEEX` | Speex noise suppression: `1` forces on, `0` forces off; otherwise on when `speexdsp_ns` is installed | auto |
 | `FRIDAY_DELEGATE` | Route work-like requests to a coding agent (`0` disables) | `1` |
 | `FRIDAY_DELEGATE_AGENT` | Agent used when the request names none | `claude` |
