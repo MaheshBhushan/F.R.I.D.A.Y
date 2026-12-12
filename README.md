@@ -335,16 +335,33 @@ friday tune-wake analyze              # compare current and tuned settings
 friday tune-wake analyze --apply      # write them to ~/.friday/env
 ```
 
-It replays the recordings through the daemon's models, VAD and Speex. The
-tuned setting has zero wakes in the background and catches the most phrases.
-The result is `FRIDAY_WAKE_THRESHOLD` (one value per model, because the two
-models were trained to different quality) and `FRIDAY_WAKE_HITS`. The
-recordings stay in `~/.friday/wake-tune/`.
+It replays the recordings through the daemon's models, VAD and Speex, and
+searches the thresholds, the debounce, VAD and Speex. The tuned setting has
+zero wakes in the background and catches the most phrases; thresholds below
+0.3 are not tried, because a short background cannot show their false-wake
+rate. The recordings stay in `~/.friday/wake-tune/`.
 
-A custom "hey friday" model, and the training pipeline behind it, are the next
-step: see `docs/microwakeword_integration_plan.md` for the microWakeWord path
-(Piper synthetic data, TensorFlow 2.18, CPU training) and the openWakeWord
-colab alternative.
+### Training the wake models
+
+`friday.onnx` and `hey_friday.onnx` are small heads on openWakeWord's
+embeddings, trained by `training/` on Piper voices and 2,000 hours of
+precomputed negatives. Every training window carries room sound under it,
+taken from the speech-free part of `~/.friday/wake-tune/background.wav`.
+The first models were trained on clips padded with digital silence and learned
+the silence: in real room noise they caught 0 of 3 held-out phrases.
+
+```bash
+cd training
+./personal.sh --exclude friday:5     # cut, featurise, train and verify both
+.venv-train/bin/python install_models.py --models models
+```
+
+`personal.py` cuts your recorded phrases out with VAD (`--exclude` drops a
+segment that is not the phrase), holds the last 3 of each out for testing and
+adds the background as negatives. `train_head.py` selects the checkpoint by
+debounced wakes per hour on 10.7 hours of validation audio. Mixing your own
+phrases into training (`--real-share`) is off: with 7 phrases it raised false
+wakes from 2.4 to 27 an hour.
 
 ### YouTube Music (`ytmx`)
 A `[ytmx]` table also turns on these music features:

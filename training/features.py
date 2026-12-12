@@ -77,6 +77,52 @@ def _place(audio: np.ndarray, rng: random.Random) -> np.ndarray:
     ])
 
 
+# Room sound laid under every training window. A real microphone never
+# delivers exact zeros, and heads trained on zero-padded clips learned the
+# zeros: measured 2026-12-12, the shipped friday head caught 10/10 of the
+# user's phrases padded with zeros and 6/10 padded with his room tone (RMS 78).
+NOISE_PATH = Path.home() / ".friday" / "wake-tune" / "background.wav"
+_NOISE: dict[str, "np.ndarray | None"] = {}
+# Frames of the room recording with a VAD score under this are room tone.
+# Speech under every positive taught the head "someone is talking": with the
+# whole recording (22% speech) as noise, 26 false wakes an hour.
+ROOM_TONE_VAD = 0.1
+
+
+def _room_tone(path: "Path | None") -> "np.ndarray | None":
+    """The speech-free frames of a room recording, joined."""
+    audio = _read_wav(path) if path and path.exists() else None
+    if audio is None:
+        return None
+    from openwakeword.vad import VAD
+
+    vad, keep = VAD(), []
+    for i in range(0, len(audio) - 1280 + 1, 1280):
+        frame = audio[i:i + 1280]
+        vad(frame)
+        if vad.prediction_buffer[-1] < ROOM_TONE_VAD:
+            keep.append(frame)
+    return np.concatenate(keep) if keep else None
+
+
+def _room(window: np.ndarray, rng: random.Random, noise_path: "Path | None") -> np.ndarray:
+    """`window` with room sound added across all of it, phrase included.
+
+    Room tone at a random level when there is a recording, always over a
+    little Gaussian hiss, so no sample is ever digital silence.
+    """
+    key = str(noise_path)
+    if key not in _NOISE:
+        _NOISE[key] = _room_tone(noise_path)
+    noise = _NOISE[key]
+    gen = np.random.default_rng(rng.getrandbits(32))
+    x = window.astype(np.float32) + gen.normal(0.0, rng.uniform(2.0, 40.0), len(window))
+    if noise is not None and len(noise) > len(window):
+        start = rng.randint(0, len(noise) - len(window))
+        x += noise[start:start + len(window)].astype(np.float32) * rng.uniform(0.1, 1.5)
+    return np.clip(x, -32768, 32767).astype(np.int16)
+
+
 GAP_SAMPLES = 7680          # 0.48s of silence between clips, a whole number
                             # of 1280-sample frames so the 2.00s window that
                             # follows lands on a frame boundary.
@@ -100,18 +146,18 @@ def _stream_shard(job: tuple) -> np.ndarray:
     """
     from openwakeword.utils import AudioFeatures
 
-    paths, seed = job
+    paths, seed, noise_path = job
     af = AudioFeatures()
     rng = random.Random(seed)
-    gap = np.zeros(GAP_SAMPLES, dtype=np.int16)
+    silence = np.zeros(GAP_SAMPLES, dtype=np.int16)
     out, skipped = [], 0
     for path in paths:
         audio = _read_wav(Path(path))
         if audio is None or audio.size == 0:
             skipped += 1
             continue
-        placed = _place(audio, rng)
-        for chunk in (gap, placed):
+        placed = _room(_place(audio, rng), rng, noise_path)
+        for chunk in (_room(silence, rng, noise_path), placed):
             for i in range(0, len(chunk), 1280):
                 af(chunk[i:i + 1280])
         # The trailing 16 embeddings now cover exactly the 2.00s window.
@@ -124,7 +170,7 @@ def _stream_shard(job: tuple) -> np.ndarray:
 
 
 def compute_streaming(paths: list, seed: int = 0,
-                      workers: int = 0) -> np.ndarray:
+                      workers: int = 0, noise_path: "Path | None" = None) -> np.ndarray:
     """Streaming-path features, sharded across cores.
 
     Single-threaded this is ~90 minutes for 42k clips because every 80ms frame
@@ -134,7 +180,7 @@ def compute_streaming(paths: list, seed: int = 0,
 
     workers = workers or max(1, min(8, (os.cpu_count() or 2) - 1))
     shards = [list(paths[i::workers]) for i in range(workers)]
-    jobs = [(shard, seed + i) for i, shard in enumerate(shards) if shard]
+    jobs = [(shard, seed + i, noise_path) for i, shard in enumerate(shards) if shard]
     print(f"    streaming path: {len(paths)} clips across {len(jobs)} workers",
           flush=True)
     with mp.Pool(len(jobs)) as pool:
@@ -149,7 +195,7 @@ def compute_streaming(paths: list, seed: int = 0,
 
 
 def compute(paths: list, batch_size: int = 64, seed: int = 0,
-            progress_every: int = 2000) -> np.ndarray:
+            progress_every: int = 2000, noise_path: "Path | None" = None) -> np.ndarray:
     """Feature array of shape (n, 16, 96) for the given WAV paths."""
     from openwakeword.utils import AudioFeatures
 
@@ -161,7 +207,7 @@ def compute(paths: list, batch_size: int = 64, seed: int = 0,
         if audio is None or audio.size == 0:
             skipped += 1
             continue
-        batch.append(_place(audio, rng))
+        batch.append(_room(_place(audio, rng), rng, noise_path))
         if len(batch) >= batch_size:
             out.append(af.embed_clips(np.stack(batch), batch_size=batch_size))
             batch = []
@@ -200,6 +246,9 @@ def main() -> int:
                          "because the precomputed negatives were built that "
                          "way and a positives-only path switch would let the "
                          "head separate on the artefact instead of the phrase.")
+    ap.add_argument("--noise", type=Path, default=NOISE_PATH,
+                    help="room recording laid under every window; hiss only "
+                         "when the file is missing")
     args = ap.parse_args()
 
     clips = Path(args.clips) / args.target
@@ -210,6 +259,9 @@ def main() -> int:
         "positive_train": sorted(clips.glob("positive_train/*.wav")),
         "positive_test": sorted(clips.glob("positive_test/*.wav")),
         "adversarial": sorted(clips.glob("adversarial/*/*.wav")),
+        # The user's own voice and room, from personal.py.
+        "positive_real": sorted(clips.glob("positive_real/*.wav")),
+        "adversarial_real": sorted(clips.glob("adversarial_real/*.wav")),
     }
     for name, paths in groups.items():
         seed = abs(hash(name)) % 10_000
@@ -227,10 +279,11 @@ def main() -> int:
                 continue
             print(f"  {name} [{mode}]: {len(paths)} clips", flush=True)
             if mode == "batch":
-                features = compute(paths, batch_size=args.batch_size, seed=seed)
+                features = compute(paths, batch_size=args.batch_size, seed=seed,
+                                   noise_path=args.noise)
             else:
                 features = compute_streaming(paths, seed=seed,
-                                             workers=args.workers)
+                                             workers=args.workers, noise_path=args.noise)
             np.save(dest, features)
             print(f"  {name} [{mode}]: -> {features.shape}", flush=True)
     return 0

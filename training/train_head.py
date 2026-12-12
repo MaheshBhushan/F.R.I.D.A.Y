@@ -115,14 +115,22 @@ def contiguous_windows(stream: np.ndarray, stride: int = 1) -> np.ndarray:
 
 @torch.no_grad()
 def false_accepts_per_hour(model: nn.Module, windows: np.ndarray,
-                           threshold: float, batch: int = 8192) -> float:
+                           threshold: float, hits: int = 2, batch: int = 8192) -> float:
+    """Wakes per hour as FRIDAY would have them on `windows` (stride 1).
+
+    A run of at least `hits` consecutive windows over the threshold is one
+    wake, however long it lasts. Counting every window, as this did before,
+    overstated a model with sustained detections 2-4x.
+    """
     model.eval()
-    fired = 0
-    for i in range(0, len(windows), batch):
-        chunk = torch.from_numpy(windows[i:i + batch])
-        fired += int((model(chunk).squeeze(-1) >= threshold).sum())
+    scores = np.concatenate([
+        model(torch.from_numpy(windows[i:i + batch])).squeeze(-1).numpy()
+        for i in range(0, len(windows), batch)
+    ])
+    edges = np.diff(np.concatenate(([0], (scores >= threshold).astype(np.int8), [0])))
+    runs = np.flatnonzero(edges == -1) - np.flatnonzero(edges == 1)
     hours = len(windows) * SECONDS_PER_EMBEDDING / 3600.0
-    return fired / hours if hours else float("inf")
+    return int((runs >= hits).sum()) / hours if hours else float("inf")
 
 
 @torch.no_grad()
@@ -178,6 +186,13 @@ def main() -> int:
                     help="checkpoints below this recall are never kept, "
                          "however few false accepts they have")
     ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument("--hits", type=int, default=2,
+                    help="consecutive windows a wake needs, as FRIDAY_WAKE_HITS")
+    ap.add_argument("--real-share", type=float, default=0.0,
+                    help="share of each positive batch drawn from the user's "
+                         "own recordings (positive_real). Off by default: with "
+                         "7 phrases at 1/3, false wakes rose from 2.4 to 27 "
+                         "an hour (2026-12-12). Worth retrying with many more.")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
@@ -207,6 +222,9 @@ def main() -> int:
     pos_train_b, pos_train_s = load_group("positive_train")
     pos_test_b, pos_test_s = load_group("positive_test")
     adv_b, adv_s = load_group("adversarial")
+    real_b, real_s = load_group("positive_real")
+    adv_real_b, adv_real_s = load_group("adversarial_real")
+    pos_real = np.concatenate([real_b, real_s])
 
     if not len(pos_train_s):
         print("no streaming-path positives found. Run features.py with "
@@ -215,7 +233,7 @@ def main() -> int:
         return 1
 
     pos_train = np.concatenate([pos_train_b, pos_train_s])
-    adversarial = np.concatenate([adv_b, adv_s])
+    adversarial = np.concatenate([adv_b, adv_s, adv_real_b, adv_real_s])
     # Recall is reported and selected on the STREAMING test set only. Batch
     # recall is what made the last model look shippable when it could not hear
     # anything at all, so it is printed for comparison and never selected on.
@@ -225,7 +243,8 @@ def main() -> int:
           f"(batch {len(pos_train_b)} + streaming {len(pos_train_s)})")
     print(f"           test  streaming {pos_test_s.shape} "
           f"batch {pos_test_b.shape}")
-    print(f"adversarial      {adversarial.shape}")
+    print(f"adversarial      {adversarial.shape} (real room {len(adv_real_b)})")
+    print(f"real voice       {pos_real.shape}")
 
     stream = np.load(args.negatives, mmap_mode="r")
     if stream.dtype != np.float32:
@@ -252,6 +271,7 @@ def main() -> int:
     # where the decision boundary belongs, so they are oversampled relative to
     # their share of the data.
     n_pos = args.batch_size // 4
+    n_real = int(n_pos * args.real_share) if len(pos_real) else 0
     n_adv = args.batch_size // 4 if len(adversarial) else 0
     n_neg = args.batch_size - n_pos - n_adv
 
@@ -263,7 +283,9 @@ def main() -> int:
     states: dict[int, dict] = {}
     for step in range(1, args.steps + 1):
         model.train()
-        parts = [pos_train[rng.integers(0, len(pos_train), n_pos)]]
+        parts = [pos_train[rng.integers(0, len(pos_train), n_pos - n_real)]]
+        if n_real:
+            parts.append(pos_real[rng.integers(0, len(pos_real), n_real)])
         labels = [np.ones(n_pos, dtype=np.float32)]
         if n_adv:
             parts.append(adversarial[rng.integers(0, len(adversarial), n_adv)])
@@ -282,7 +304,7 @@ def main() -> int:
         sched.step()
 
         if step % 500 == 0 or step == args.steps:
-            fp = false_accepts_per_hour(model, val_windows, args.threshold)
+            fp = false_accepts_per_hour(model, val_windows, args.threshold, args.hits)
             rec = recall(model, pos_test, args.threshold)
             rec_b = (recall(model, pos_test_b, args.threshold)
                      if len(pos_test_b) else float("nan"))
@@ -336,6 +358,8 @@ def main() -> int:
         "validation_hours": round(val_hours, 2),
         "positives_train": int(len(pos_train)),
         "positives_train_streaming": int(len(pos_train_s)),
+        "positives_real": int(len(pos_real)),
+        "real_share": args.real_share if len(pos_real) else 0.0,
         "recall_basis": "streaming-path features (inference space)",
         "adversarial": int(len(adversarial)),
         "negative_pool": int(len(neg_pool)),
