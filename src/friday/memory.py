@@ -210,24 +210,35 @@ class Memory:
     def forget(self, row_id: int, note: str | None = None) -> int | None:
         """Retire one row so no search returns it, history included. With
         `note`, a correction takes its place with the same project and
-        importance. Returns the correction's id, the row's own id without a
-        note, or None if the id is unknown or already forgotten."""
+        importance. Rows a forgotten summary had folded return to the live
+        store, so the turns behind a wrong summary are not lost with it.
+        Returns the correction's id, the row's own id without a note, or None
+        if the id is unknown or already forgotten."""
         row = self._conn.execute(
             "SELECT id, project, importance FROM memories WHERE id = ? AND kind != ?",
             (row_id, RETIRED),
         ).fetchone()
         if row is None:
             return None
+        # Retire first: a note equal to this row's own text would otherwise
+        # dedupe in `record` to the row being retired, and the fact is lost.
+        self._conn.execute(
+            "UPDATE memories SET superseded_by = ?, kind = ? WHERE id = ?",
+            (row_id, RETIRED, row_id),
+        )
+        self._conn.execute(
+            "UPDATE memories SET superseded_by = NULL WHERE superseded_by = ? AND kind != ?",
+            (row_id, RETIRED),
+        )
         replacement = row_id
         if note:
             replacement = self.record(
                 note, kind="semantic", project=row["project"],
                 importance=max(row["importance"], 0.5),
             )
-        self._conn.execute(
-            "UPDATE memories SET superseded_by = ?, kind = ? WHERE id = ?",
-            (replacement, RETIRED, row_id),
-        )
+            self._conn.execute(
+                "UPDATE memories SET superseded_by = ? WHERE id = ?", (replacement, row_id),
+            )
         self._conn.commit()
         return replacement
 

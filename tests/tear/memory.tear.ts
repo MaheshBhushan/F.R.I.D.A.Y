@@ -1,7 +1,7 @@
 // Model test for friday.memory.Memory: remember / turn / forget / consolidate
 // in seeded orders against the real SQLite store (via memory_worker.py).
 // Run: cd tests/tear && bunx tear test memory.tear.ts --runs 300
-import { assert, choice, host, knownBug, test, type Choice } from "@anomaly/tear/mbt";
+import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
@@ -81,9 +81,6 @@ export default test<Act, State, { mem: typeof mem }>({
         "remember-row-live", `remember returned ${reply}: ${JSON.stringify(r)}`);
     }
     if (a.op === "forget" && reply !== null && a.note !== null) {
-      // forget(id, note) where note equals the row's own text: record()
-      // dedupes to the row itself, which is then retired, so the fact is lost.
-      if (reply === a.id) knownBug("forget-note-dedupes-to-self");
       const r = byId.get(reply as number);
       assert(!!r && r.kind !== "retired" && r.superseded_by === null && r.text === a.note,
         "forget-correction-live", `forget(${a.id}, ${JSON.stringify(a.note)}) -> ${reply}: ${JSON.stringify(r)}`);
@@ -97,9 +94,6 @@ export default test<Act, State, { mem: typeof mem }>({
       assert(r.kind === "retired" || r.superseded_by !== r.id, "no-self-supersede", JSON.stringify(r));
       if (r.superseded_by !== null && r.kind !== "retired") {
         const s = byId.get(r.superseded_by);
-        // Forgetting a summary leaves its folded turns pointing at a retired
-        // row: out of retrieve() and of every future consolidation.
-        if (s?.kind === "retired") knownBug("forgotten-summary-orphans-turns");
         assert(!!s && s.kind !== "retired", "superseder-live",
           `row ${r.id} folded into ${r.superseded_by}, which is ${JSON.stringify(s)}`);
       }

@@ -396,6 +396,25 @@ def test_forgotten_rows_stay_out_of_history_search_too(tmp_path):
     mem.close()
 
 
+def test_forget_with_the_same_text_keeps_the_fact(tmp_path):
+    mem = Memory(tmp_path / "memory.db")
+    fact = mem.record("likes tea", kind="semantic", importance=0.5)
+    replacement = mem.forget(fact, "likes tea")
+    assert replacement != fact
+    assert [r["text"] for r in mem.facts()] == ["likes tea"]
+    mem.close()
+
+
+def test_forgetting_a_summary_returns_its_turns_to_the_live_store(tmp_path):
+    mem = Memory(tmp_path / "memory.db")
+    raw = [mem.record(f"tuned the hnsw ef parameter run {i}", created_at=1000.0 + i) for i in range(2)]
+    summary = mem.consolidate(raw, "Tuned HNSW twice.")
+    mem.forget(summary)
+    assert {r["id"] for r in mem.search("hnsw ef parameter", limit=10)} == set(raw)
+    assert [r["id"] for r in mem.settled_episodes(before=2000.0)] == raw
+    mem.close()
+
+
 def test_consolidation_folds_only_settled_months_and_keeps_facts_first(tmp_path):
     from friday.scripts import consolidate_memory as cm
 
