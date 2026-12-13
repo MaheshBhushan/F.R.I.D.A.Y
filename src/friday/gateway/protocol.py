@@ -37,7 +37,8 @@ DEFAULT_GATEWAY_PORT = 8766
 # halfway through a session.
 PROTOCOL_MIN = 1
 # 2: `ask` takes `stream: true` and sends `ask.delta` events before its reply.
-PROTOCOL_MAX = 2
+# 3: `shell` and `shell.kill`, with `shell.output` and `shell.exit` events.
+PROTOCOL_MAX = 3
 
 
 class ErrorCode(str, Enum):

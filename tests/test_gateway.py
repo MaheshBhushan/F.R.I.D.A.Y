@@ -247,6 +247,72 @@ def test_streamed_ask_sends_deltas_in_order_before_the_reply():
             await gateway.stop()
 
     asyncio.run(_run())
+async def _shell_exit(client, job, timeout=10.0):
+    """Wait for this job's shell.exit event; return (exit data, joined output)."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        for name, data in client.events:
+            if name == "shell.exit" and data["job"] == job:
+                output = "".join(
+                    d["data"] for n, d in client.events
+                    if n == "shell.output" and d["job"] == job
+                )
+                return data, output
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"no shell.exit for {job}")
+
+
+def test_shell_streams_output_exit_code_and_final_cwd(tmp_path):
+    (tmp_path / "sub").mkdir()
+
+    async def _run():
+        gateway, url = await _serve(FakeLoop())
+        try:
+            async with GatewayClient(url, TOKEN) as client:
+                await client.connect()
+                reply = await client.request("shell", {
+                    "command": "echo out; echo err >&2; cd sub; exit 3",
+                    "cwd": str(tmp_path),
+                    "job": "j1",
+                })
+                assert reply["ok"], reply
+                assert reply["result"]["job"] == "j1"
+                done, output = await _shell_exit(client, "j1")
+                assert done["code"] == 3
+                assert "out\n" in output and "err\n" in output
+                # `exit` skips the cwd report; a normal end reports where it ended.
+                assert done["cwd"] == ""
+                await client.request("shell", {
+                    "command": "cd sub", "cwd": str(tmp_path), "job": "j2",
+                })
+                done, _ = await _shell_exit(client, "j2")
+                assert done["code"] == 0
+                assert done["cwd"] == str(tmp_path / "sub")
+        finally:
+            await gateway.stop()
+
+    asyncio.run(_run())
+
+
+def test_shell_kill_ends_a_running_job():
+    async def _run():
+        gateway, url = await _serve(FakeLoop())
+        try:
+            async with GatewayClient(url, TOKEN) as client:
+                await client.connect()
+                await client.request("shell", {"command": "sleep 30 & sleep 30", "job": "long"})
+                killed = await client.request("shell.kill", {"job": "long"})
+                assert killed["ok"], killed
+                done, _ = await _shell_exit(client, "long", timeout=5)
+                assert done["code"] != 0
+                again = await client.request("shell.kill", {"job": "long"})
+                assert again["ok"] is False
+        finally:
+            await gateway.stop()
+
+    asyncio.run(_run())
+
+
 def test_ask_rejects_empty_text():
     async def _run():
         gateway, url = await _serve(FakeLoop())

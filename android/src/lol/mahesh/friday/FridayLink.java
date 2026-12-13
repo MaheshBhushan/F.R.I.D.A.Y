@@ -29,6 +29,8 @@ final class FridayLink {
         void onDelta(String text);
 
         void onFridayState(String state);
+
+        void onShellEvent(String name, JSONObject data);
     }
 
     interface Reply {
@@ -37,7 +39,7 @@ final class FridayLink {
 
     static final String VERSION = "0.1.0";
     private static final int PROTOCOL_MIN = 1;
-    private static final int PROTOCOL_MAX = 2;
+    private static final int PROTOCOL_MAX = 3;
     private static final int CONNECT_TIMEOUT_MS = 4000;
     // The gateway pings every 20 s, so a silent minute means a dead path.
     private static final int READ_TIMEOUT_MS = 45000;
@@ -54,11 +56,22 @@ final class FridayLink {
     private volatile boolean running;
     private volatile Ws socket;
     private boolean ready;
+    // Last states delivered on the main thread, replayed to a new activity.
+    private String lastLink;
+    private String lastDetail = "";
+    private String lastFridayState = "";
     private int nextId;
     private Thread thread;
 
+    /** Sets the listener and replays the current state to it (main thread only). */
     void setListener(Listener listener) {
         this.listener = listener;
+        if (listener != null && lastLink != null) {
+            listener.onLink(lastLink, lastDetail);
+            if ("ready".equals(lastLink) && !lastFridayState.isEmpty()) {
+                listener.onFridayState(lastFridayState);
+            }
+        }
     }
 
     Listener listener() {
@@ -191,6 +204,7 @@ final class FridayLink {
                 backoff = 250;
                 post(() -> {
                     emitLink("ready", host);
+                    lastFridayState = fridayState;
                     Listener l = listener;
                     if (l != null) {
                         l.onFridayState(fridayState);
@@ -255,9 +269,17 @@ final class FridayLink {
                         l.onDelta(text);
                     }
                 });
+            } else if (name.startsWith("shell.")) {
+                post(() -> {
+                    Listener l = listener;
+                    if (l != null) {
+                        l.onShellEvent(name, data);
+                    }
+                });
             } else if ("state.changed".equals(name)) {
                 String state = data.optString("state");
                 post(() -> {
+                    lastFridayState = state;
                     Listener l = listener;
                     if (l != null) {
                         l.onFridayState(state);
@@ -304,6 +326,8 @@ final class FridayLink {
     }
 
     private void emitLink(String state, String detail) {
+        lastLink = state;
+        lastDetail = detail;
         Listener l = listener;
         if (l != null) {
             l.onLink(state, detail);

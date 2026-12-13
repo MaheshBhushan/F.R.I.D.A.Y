@@ -33,8 +33,12 @@ Deliberate choices:
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import os
+import pwd
+import re
+import signal
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -70,6 +74,26 @@ HANDSHAKE_TIMEOUT_S = 10.0
 CLOSE_TIMEOUT_S = 2.0
 
 SERVER_NAME = "friday-gateway"
+
+# `shell` runs a command as this user, like an ssh session would. A job that
+# outlives its budget is killed with its whole process group.
+SHELL_DEFAULT_TIMEOUT_S = 600
+SHELL_MAX_TIMEOUT_S = 24 * 3600
+# Output past this is drained but not forwarded: `cat` on a log must not stall
+# the phone or the event loop.
+SHELL_OUTPUT_CAP = 1 << 20
+SHELL_KILL_GRACE_S = 3.0
+# After the shell exits, a background child can keep its pipes open forever.
+SHELL_DRAIN_S = 1.0
+_JOB_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _login_shell() -> str:
+    with contextlib.suppress(KeyError):
+        shell = pwd.getpwuid(os.getuid()).pw_shell
+        if shell and os.access(shell, os.X_OK) and not shell.endswith("fish"):
+            return shell
+    return "/bin/bash"
 
 
 @dataclass
@@ -117,6 +141,8 @@ class Gateway:
         self._server: Any = None
         self._async_loop: asyncio.AbstractEventLoop | None = None
         self._turns_served = 0
+        self._jobs: dict[str, asyncio.subprocess.Process] = {}
+        self._job_tasks: set[asyncio.Task] = set()
 
         self._methods: dict[str, Callable[[Client, dict], Awaitable[dict]]] = {
             "health": self._m_health,
@@ -125,6 +151,8 @@ class Gateway:
             "spans.recent": self._m_spans_recent,
             "say": self._m_say,
             "ask": self._m_ask,
+            "shell": self._m_shell,
+            "shell.kill": self._m_shell_kill,
         }
 
     # ---------------------------------------------------------------- lifecycle
@@ -145,6 +173,8 @@ class Gateway:
 
     async def stop(self) -> None:
         indicator.unsubscribe(self._on_indicator)
+        for proc in list(self._jobs.values()):
+            _signal_group(proc, signal.SIGKILL)
         if self._server is not None:
             self._server.close()
             # Bounded. wait_closed() waits for in-flight connection handlers to
@@ -462,6 +492,130 @@ class Gateway:
             "error": getattr(turn, "error", "") or "",
             "action": getattr(turn, "action", "") or "",
         }
+
+
+    async def _m_shell(self, client: Client, params: dict) -> dict:
+        """Run a shell command on this machine and stream its output.
+
+        Returns at once with the job id; output arrives as `shell.output`
+        events and the end as one `shell.exit`, broadcast to every connected
+        client so a phone that reconnected mid-job still sees the result. The
+        caller may choose the job id, which lets it file output that races
+        ahead of this response. `shell.exit` carries the final working
+        directory, so a client can keep `cd` across commands.
+        """
+        command = params.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise ProtocolError(ErrorCode.BAD_REQUEST, "'command' must be a non-empty string")
+        cwd = params.get("cwd") or os.path.expanduser("~")
+        if not isinstance(cwd, str) or not os.path.isdir(cwd):
+            raise ProtocolError(ErrorCode.BAD_REQUEST, f"no such directory: {cwd}")
+        timeout = params.get("timeout", SHELL_DEFAULT_TIMEOUT_S)
+        if not isinstance(timeout, int) or not 1 <= timeout <= SHELL_MAX_TIMEOUT_S:
+            raise ProtocolError(
+                ErrorCode.BAD_REQUEST, f"timeout must be 1..{SHELL_MAX_TIMEOUT_S} seconds"
+            )
+        job = params.get("job") or os.urandom(6).hex()
+        if not isinstance(job, str) or not _JOB_ID.fullmatch(job):
+            raise ProtocolError(ErrorCode.BAD_REQUEST, "job must match [A-Za-z0-9_.-]{1,64}")
+        if job in self._jobs:
+            raise ProtocolError(ErrorCode.BAD_REQUEST, f"job {job} is already running")
+
+        cwd_read, cwd_write = os.pipe()
+        os.set_blocking(cwd_read, False)
+        script = f"{command}\n__friday_rc=$?\npwd >&{cwd_write} 2>/dev/null\nexit $__friday_rc"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                _login_shell(), "-lc", script,
+                cwd=cwd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                pass_fds=(cwd_write,),
+                start_new_session=True,
+                env={**os.environ, "TERM": "dumb", "NO_COLOR": "1"},
+            )
+        except OSError as exc:
+            os.close(cwd_read)
+            raise ProtocolError(ErrorCode.UNAVAILABLE, f"could not start the shell: {exc}") from exc
+        finally:
+            os.close(cwd_write)
+        self._jobs[job] = proc
+        events.emit("gateway", "shell", job=job, pid=proc.pid, cwd=cwd,
+                    command=events.quote(command))
+        task = asyncio.create_task(self._run_job(job, proc, timeout, cwd_read))
+        self._job_tasks.add(task)
+        task.add_done_callback(self._job_tasks.discard)
+        return {"job": job, "pid": proc.pid, "cwd": cwd}
+
+    async def _m_shell_kill(self, client: Client, params: dict) -> dict:
+        job = params.get("job")
+        proc = self._jobs.get(job) if isinstance(job, str) else None
+        if proc is None:
+            raise ProtocolError(ErrorCode.BAD_REQUEST, f"no running job {job}")
+        _signal_group(proc, signal.SIGTERM)
+        return {"job": job, "signalled": "SIGTERM"}
+
+    async def _run_job(
+        self, job: str, proc: asyncio.subprocess.Process, timeout: int, cwd_read: int
+    ) -> None:
+        started = time.monotonic()
+        sent = 0
+
+        async def _forward(stream: asyncio.StreamReader, name: str) -> None:
+            nonlocal sent
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            while chunk := await stream.read(8192):
+                text = decoder.decode(chunk)
+                if not text or sent >= SHELL_OUTPUT_CAP:
+                    continue
+                sent += len(text)
+                if sent >= SHELL_OUTPUT_CAP:
+                    text += "\n[output truncated]\n"
+                await self.broadcast("shell.output", {"job": job, "stream": name, "data": text})
+
+        readers = [
+            asyncio.create_task(_forward(proc.stdout, "stdout")),
+            asyncio.create_task(_forward(proc.stderr, "stderr")),
+        ]
+        timed_out = False
+        try:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout)
+            except TimeoutError:
+                timed_out = True
+                _signal_group(proc, signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(proc.wait(), SHELL_KILL_GRACE_S)
+                except TimeoutError:
+                    _signal_group(proc, signal.SIGKILL)
+                    await proc.wait()
+            _, stuck = await asyncio.wait(readers, timeout=SHELL_DRAIN_S)
+            for reader in stuck:
+                reader.cancel()
+            final_cwd = ""
+            with contextlib.suppress(BlockingIOError, OSError):
+                final_cwd = os.read(cwd_read, 4096).decode("utf-8", "replace").strip()
+        finally:
+            os.close(cwd_read)
+            self._jobs.pop(job, None)
+            for reader in readers:
+                reader.cancel()
+        code = proc.returncode
+        events.emit("gateway", "shell exit", job=job, code=code, timed_out=timed_out)
+        await self.broadcast("shell.exit", {
+            "job": job,
+            "code": code,
+            "timed_out": timed_out,
+            "cwd": final_cwd,
+            "duration_ms": round((time.monotonic() - started) * 1000),
+        })
+
+
+def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:
+    """Signal the job's whole process group; it is its own session leader."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, sig)
 
 
 def _peer_of(socket: Any) -> str:

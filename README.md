@@ -10,7 +10,7 @@
 
 FRIDAY listens for a wake word, transcribes speech, decides whether a request can be handled locally, and streams the answer back through speech. It is built for the questions and interruptions that happen while developing: “what branch am I on?”, “is the server running?”, “stop”, or a task that needs an LLM and tools.
 
-The key design choice is a three-tier router. Reflexes and machine-state queries stay local; only open-ended work reaches the LLM (Gemini 3.5 Flash-Lite on the free tier by default). Speech runs on Deepgram: Flux English for recognition and Aura-2 Thalia for the voice. Recognized tools run without confirmation, while argument sanitization and an allowlist reject unsafe or unknown calls.
+The key design choice is a three-tier router. Reflexes and machine-state queries stay local; only open-ended work reaches the LLM (Gemini 3.5 Flash-Lite on the free tier by default). Speech runs on Deepgram: Flux English for recognition and Aura-2 Pandora, a British voice, for speech. Recognized tools run without confirmation, while argument sanitization and an allowlist reject unsafe or unknown calls.
 
 > [!NOTE]
 > This is a Linux desktop project, not a cross-platform voice assistant. It expects a PipeWire/PulseAudio-compatible audio session and currently uses the bundled openWakeWord phrase **“alexa”** by default.
@@ -375,13 +375,17 @@ A `[ytmx]` table also turns on these music features:
 
 ## Android app
 
-`android/` holds a small native app (Java, no Gradle, about 35 KB). You type or speak a request on the phone. The laptop's FRIDAY answers through the gateway, so the phone gets the same router, tools, CLIs and memory as the voice loop. The reply streams in and the phone speaks it sentence by sentence while it arrives.
+`android/` holds a small native app (Java, no Gradle). It is about 20 MB, almost all of it ONNX Runtime for the wake word. You type or speak a request on the phone. The laptop's FRIDAY answers through the gateway, so the phone gets the same router, tools, CLIs and memory as the voice loop. The reply streams in and the phone speaks it sentence by sentence while it arrives.
 
 - One socket stays open while the app runs, so a request costs one round trip. It reconnects at once after a network change.
 - Speech recognition and the voice run on the phone (Android `SpeechRecognizer`, preferring on-device, and `TextToSpeech`). "Speak on laptop" also plays the reply through the laptop.
 - A turn asked with "Speak on laptop" off plays no acknowledgement on the laptop either.
 - The Quick Settings tile "FRIDAY" opens the app already listening. The app also answers the Android assist and voice-command intents.
 - Each reply shows its tier, the time to the first token and the total time.
+- Shell mode runs commands on the laptop as your user, like an ssh session: the "Shell" switch, or a `$ ` prefix on one message. Output streams in; long-press a running command to stop it. `cd` carries over to the next command. A spoken command waits in the text field until you press send. Each command has a 10-minute limit, and the gateway log records every command.
+- The wake word runs on the phone too: "Friday" and "Hey Friday", with the laptop's own models, thresholds, Silero VAD gate and 3-frame debounce. `WakeDetector.java` ports openWakeWord's streaming pipeline to ONNX Runtime; on the laptop's `~/.friday/wake-tune` recordings its scores match the Python detector to four decimals. Turn it on in the menu ("Wake word: turn on"). It runs as a foreground service with a microphone notification and opens FRIDAY listening, also over the lock screen. The shell, settings and history stay behind the lock.
+- A voice turn opens a conversation, like the laptop's follow-up window: after each reply FRIDAY listens again without the wake word. Silence, "stop", "that's all", "bye" or leaving the app ends it; "thanks" is answered and then ends it. Replies keep context because the laptop's session memory holds the recent turns from the laptop and the phone together.
+- The phone speaks with Google's on-device British voice (`en-gb-x-gbc-local` when installed). The menu's "Voice" item lists the British, Irish and Australian voices and plays a sample.
 
 The gateway stays bound to `127.0.0.1`. Tailscale forwards the laptop's tailnet port to it, so only tailnet devices that hold the token can reach it:
 
@@ -397,9 +401,11 @@ adb install -r android/build/friday.apk
 # Provision host and token without typing the token on the phone:
 printf 'am start -n lol.mahesh.friday/.MainActivity --es host %s --es token %s\n' \
   "$(tailscale ip -4)" "$(cat ~/.friday/gateway-token)" | adb shell
+# Let the wake word open the app from the background, and keep it out of battery optimisation:
+adb shell 'appops set lol.mahesh.friday SYSTEM_ALERT_WINDOW allow; dumpsys deviceidle whitelist +lol.mahesh.friday'
 ```
 
-The gateway protocol is version 2: `ask` with `"stream": true` sends `ask.delta` events before its reply. Version 1 clients are unaffected.
+The gateway protocol is version 3. In version 2, `ask` with `"stream": true` sends `ask.delta` events before its reply. Version 3 adds `shell` (`command`, optional `cwd`, `job`, `timeout`) and `shell.kill`, which broadcast `shell.output` and `shell.exit` events. Older clients are unaffected.
 
 ## Safety model
 
@@ -413,7 +419,7 @@ Tool names are explicitly allowlisted and mapped to a risk level:
 | Destructive | Runs automatically |
 | Unknown | Default denial |
 
-The gateway binds to `127.0.0.1` by default and requires a token. The phone reaches it only through `tailscale serve`. Sensitive `/proc` paths are blocked, command arguments are sanitised, and web queries resembling credentials or local-data dumps are rejected before network access.
+The gateway binds to `127.0.0.1` by default and requires a token. The phone reaches it only through `tailscale serve`. The gateway's `shell` method gives full shell access as your user to anyone who holds the token. Sensitive `/proc` paths are blocked, command arguments are sanitised, and web queries resembling credentials or local-data dumps are rejected before network access.
 
 ## Repository structure
 
@@ -460,7 +466,7 @@ android/         phone client for the gateway (build.sh, no Gradle)
 | `FRIDAY_STT_MODEL` | Deepgram Flux model; use `flux-general-multi` to also speak Spanish, French, German, Hindi, Russian, Portuguese, Japanese, Italian or Dutch | `flux-general-en` |
 | `FRIDAY_STT_KEYTERMS` | Comma-separated vocabulary to bias recognition toward (project names, tool names) | unset |
 | `FRIDAY_TTS_BACKEND` | Speech synthesis: `deepgram` (Aura) or `kokoro` (local and free; needs `espeak-ng` and `uv run python -m friday.voice.kokoro download`) | `deepgram` |
-| `FRIDAY_TTS_VOICE` | Deepgram Aura voice model; the bundled acknowledgement clips use Thalia | `aura-2-thalia-en` |
+| `FRIDAY_TTS_VOICE` | Deepgram Aura voice model; the bundled acknowledgement clips use Pandora | `aura-2-pandora-en` |
 | `FRIDAY_KOKORO_VOICE` | Kokoro voice | `af_heart` |
 | `FRIDAY_KOKORO_MODEL` | Kokoro model file in `FRIDAY_KOKORO_DIR` | `kokoro-v1.0.onnx` |
 | `FRIDAY_KOKORO_DIR` | Kokoro model directory | `~/.friday/kokoro` |

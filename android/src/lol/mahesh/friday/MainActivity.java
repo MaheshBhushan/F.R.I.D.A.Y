@@ -19,6 +19,9 @@ import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+import android.app.KeyguardManager;
+import android.speech.tts.Voice;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -29,6 +32,7 @@ import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ScrollView;
@@ -40,7 +44,11 @@ import org.json.JSONObject;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * FRIDAY on the phone: type or speak a request, the laptop's FRIDAY answers
@@ -49,9 +57,11 @@ import java.util.Locale;
  */
 public final class MainActivity extends Activity implements FridayLink.Listener {
     static final String ACTION_LISTEN = "lol.mahesh.friday.LISTEN";
+    static final String ACTION_WAKE = "lol.mahesh.friday.WAKE";
 
     private static final FridayLink LINK = new FridayLink();
     private static final int REQUEST_MIC = 1;
+    private static final int REQUEST_WAKE = 2;
     // Keep the socket warm this long after the app leaves the screen.
     private static final long IDLE_DISCONNECT_MS = 10 * 60 * 1000;
 
@@ -64,26 +74,43 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
     private static final int OK = Color.parseColor("#3FB950");
     private static final int WARN = Color.parseColor("#D29922");
     private static final int ERROR = Color.parseColor("#F85149");
+    private static final int SHELL_BG = Color.parseColor("#0A0C10");
+    // A phone TextView slows down badly past a few hundred kilobytes.
+    private static final int SHELL_VIEW_CAP = 200_000;
+    // Google's British voices, most natural first. gbc, gba and gbg are female.
+    private static final String[] BRITISH_VOICES = {
+            "en-gb-x-gbc-local", "en-gb-x-gba-local", "en-gb-x-gbg-local",
+            "en-gb-x-gbc-network", "en-gb-x-gba-network", "en-gb-x-gbg-network"};
+    private static final String GOOGLE_TTS = "com.google.android.tts";
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable idleStop = LINK::stop;
     private final ArrayDeque<Ask> asks = new ArrayDeque<>();
+    private final Map<String, Job> jobs = new HashMap<>();
+    private int jobCounter;
 
     private SharedPreferences prefs;
     private LinearLayout transcript;
     private ScrollView scroll;
     private EditText input;
-    private Button mic;
+    private ImageButton mic;
     private TextView linkView;
     private TextView fridayView;
     private CheckBox speakHere;
     private CheckBox speakLaptop;
+    private CheckBox shellMode;
 
     private TextToSpeech tts;
     private boolean ttsReady;
     private int utterance;
     private SpeechRecognizer recognizer;
     private boolean listening;
+    // A voice turn opens a conversation: after each reply FRIDAY listens again
+    // without the wake word, like the laptop's follow-up window, until you go
+    // quiet, say "stop", or leave the app.
+    private boolean conversation;
+    private boolean visible;
+    private final java.util.Set<String> speaking = new java.util.HashSet<>();
     private boolean listenWhenAllowed;
     private ConnectivityManager.NetworkCallback networkCallback;
 
@@ -102,6 +129,20 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         }
     }
 
+    /** One shell command running on the laptop. */
+    private static final class Job {
+        final TextView output;
+        final TextView meta;
+        final StringBuilder text;
+        boolean truncated;
+
+        Job(TextView output, TextView meta, String prompt) {
+            this.output = output;
+            this.meta = meta;
+            this.text = new StringBuilder(prompt);
+        }
+    }
+
     // ------------------------------------------------------------------ lifecycle
 
     @Override
@@ -109,7 +150,34 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         super.onCreate(state);
         prefs = getSharedPreferences("friday", MODE_PRIVATE);
         setContentView(buildUi());
-        tts = new TextToSpeech(this, status -> ttsReady = status == TextToSpeech.SUCCESS);
+        // Google's engine has the British voices; without it Android falls
+        // back to the default engine.
+        tts = new TextToSpeech(this, status -> {
+            ttsReady = status == TextToSpeech.SUCCESS;
+            if (ttsReady) {
+                applyVoice(prefs.getString("voice", ""));
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override
+                    public void onStart(String id) {
+                    }
+
+                    @Override
+                    public void onDone(String id) {
+                        main.post(() -> utteranceEnded(id));
+                    }
+
+                    @Override
+                    public void onError(String id) {
+                        main.post(() -> utteranceEnded(id));
+                    }
+
+                    @Override
+                    public void onStop(String id, boolean interrupted) {
+                        main.post(() -> utteranceEnded(id));
+                    }
+                });
+            }
+        }, GOOGLE_TTS);
         handleIntent(getIntent());
     }
 
@@ -128,12 +196,28 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         LINK.configure(prefs.getString("host", ""), prefs.getInt("port", 8766), prefs.getString("token", ""));
         LINK.start();
         watchNetwork();
+        visible = true;
+        if (prefs.getBoolean("wake", false) && !WakeService.isRunning()
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            // A microphone service may only start while the app is on screen.
+            WakeService.start(this);
+        }
     }
 
     @Override
     protected void onStop() {
         super.onStop();
         unwatchNetwork();
+        visible = false;
+        endConversation();
+        if (listening && recognizer != null) {
+            recognizer.cancel();
+            setListening(false);
+        }
+        turnSettled();
+        // Shown over the lock screen only for the wake turn itself.
+        setShowWhenLocked(false);
+        setTurnScreenOn(false);
         main.postDelayed(idleStop, IDLE_DISCONNECT_MS);
     }
 
@@ -175,7 +259,11 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
             LINK.configure(prefs.getString("host", ""), prefs.getInt("port", 8766), prefs.getString("token", ""));
         }
         String action = intent.getAction();
-        if (ACTION_LISTEN.equals(action) || Intent.ACTION_ASSIST.equals(action)
+        if (ACTION_WAKE.equals(action)) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        }
+        if (ACTION_WAKE.equals(action) || ACTION_LISTEN.equals(action) || Intent.ACTION_ASSIST.equals(action)
                 || Intent.ACTION_VOICE_COMMAND.equals(action)) {
             intent.setAction(Intent.ACTION_MAIN);
             startListening();
@@ -223,14 +311,16 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         toggles.setPadding(dp(12), 0, dp(12), 0);
         speakHere = toggle("Speak here", prefs.getBoolean("speak_here", true), "speak_here");
         speakLaptop = toggle("Speak on laptop", prefs.getBoolean("speak_laptop", false), "speak_laptop");
+        shellMode = toggle("Shell", prefs.getBoolean("shell_mode", false), "shell_mode");
         toggles.addView(speakHere);
         toggles.addView(speakLaptop);
+        toggles.addView(shellMode);
         root.addView(toggles);
 
         LinearLayout bar = row();
         bar.setPadding(dp(12), dp(6), dp(12), dp(12));
         input = new EditText(this);
-        input.setHint("Ask FRIDAY");
+        input.setHint(idleHint());
         input.setHintTextColor(MUTED);
         input.setTextColor(FG);
         input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
@@ -248,12 +338,13 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
             }
             return false;
         });
-        mic = new Button(this);
-        mic.setText("🎤");
-        mic.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        mic = new ImageButton(this);
+        mic.setImageResource(R.drawable.ic_mic);
+        mic.setContentDescription("Speak");
         mic.setBackground(rounded(ACCENT, dp(28)));
         mic.setOnClickListener(v -> {
             if (listening) {
+                endConversation();
                 recognizer.stopListening();
             } else {
                 startListening();
@@ -268,9 +359,15 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
     }
 
     private void showMenu(View anchor) {
+        if (getSystemService(KeyguardManager.class).isKeyguardLocked()) {
+            system("Unlock the phone for settings and history.", WARN);
+            return;
+        }
         PopupMenu menu = new PopupMenu(this, anchor);
         menu.getMenu().add("Laptop health");
         menu.getMenu().add("Recent turns");
+        menu.getMenu().add("Voice");
+        menu.getMenu().add(prefs.getBoolean("wake", false) ? "Wake word: turn off" : "Wake word: turn on");
         menu.getMenu().add("Clear screen");
         menu.getMenu().add("Settings");
         menu.setOnMenuItemClickListener(item -> {
@@ -279,6 +376,10 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
                 showHealth();
             } else if (label.startsWith("Recent")) {
                 showRecent();
+            } else if (label.startsWith("Voice")) {
+                showVoices();
+            } else if (label.startsWith("Wake")) {
+                setWake(!prefs.getBoolean("wake", false));
             } else if (label.startsWith("Clear")) {
                 transcript.removeAllViews();
             } else {
@@ -369,10 +470,295 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
 
     private void submitTyped() {
         String text = input.getText().toString().trim();
-        if (!text.isEmpty()) {
-            input.setText("");
+        if (text.isEmpty()) {
+            return;
+        }
+        boolean shell = text.startsWith("$ ") || shellMode.isChecked();
+        if (shell && getSystemService(KeyguardManager.class).isKeyguardLocked()) {
+            // The wake word opens FRIDAY over the lock screen; the shell stays
+            // behind the lock.
+            system("Unlock the phone to use the shell.", WARN);
+            return;
+        }
+        input.setText("");
+        if (text.startsWith("$ ")) {
+            runShell(text.substring(2).trim());
+        } else if (shell) {
+            runShell(text);
+        } else {
             ask(text);
         }
+    }
+
+    // --------------------------------------------------------------- wake word
+
+    private void setWake(boolean on) {
+        if (on && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
+                    Manifest.permission.POST_NOTIFICATIONS}, REQUEST_WAKE);
+            return;
+        }
+        prefs.edit().putBoolean("wake", on).apply();
+        if (on) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_WAKE);
+            }
+            WakeService.start(this);
+            system("Wake word on: say “Friday” or “Hey Friday”.", MUTED);
+        } else {
+            WakeService.stop(this);
+            system("Wake word off.", MUTED);
+        }
+    }
+
+    /**
+     * Runs once nothing is listening, waiting or speaking: listens again while
+     * a conversation is open, else hands the microphone back to the wake word.
+     */
+    private void turnSettled() {
+        if (listening || !asks.isEmpty() || !speaking.isEmpty()) {
+            return;
+        }
+        if (conversation && visible) {
+            // A short gap so the tail of the reply is not heard as speech.
+            main.postDelayed(() -> {
+                if (conversation && visible && !listening && asks.isEmpty() && speaking.isEmpty()) {
+                    startListening();
+                }
+            }, 250);
+            return;
+        }
+        WakeService.resumeAfterTurn();
+    }
+
+    private void endConversation() {
+        conversation = false;
+    }
+
+    private void utteranceEnded(String id) {
+        if (speaking.remove(id)) {
+            turnSettled();
+        }
+    }
+
+    // Said alone, these end the conversation without a request.
+    private static final java.util.Set<String> DISMISS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "stop", "cancel", "never mind", "nevermind", "nothing", "that's all", "that is all", "no",
+            "nope", "no thanks", "goodbye", "bye", "exit", "quit", "stop listening", "go to sleep"));
+    // These still reach FRIDAY so she can answer, then the conversation ends.
+    private static final java.util.Set<String> THANKS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "thanks", "thank you", "thanks friday", "thank you friday", "cheers", "that's it thanks"));
+
+    private static String normalize(String text) {
+        return text.toLowerCase(Locale.ROOT).replaceAll("[^a-z' ]", " ").replaceAll("\\s+", " ").trim();
+    }
+
+    // ------------------------------------------------------------------- shell
+
+    /** Runs `command` on the laptop in the last working directory. */
+    private void runShell(String command) {
+        if (command.isEmpty()) {
+            return;
+        }
+        String cwd = prefs.getString("shell_cwd", "");
+        String job = "p" + SystemClock.elapsedRealtime() + "-" + (++jobCounter);
+        TextView output = text("", 13, FG);
+        output.setTypeface(Typeface.MONOSPACE);
+        output.setTextIsSelectable(true);
+        output.setBackground(rounded(SHELL_BG, dp(10)));
+        output.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        transcript.addView(output, params);
+        TextView meta = text("running · long-press to stop", 11, MUTED);
+        meta.setPadding(dp(6), 0, 0, dp(8));
+        transcript.addView(meta);
+        Job running = new Job(output, meta, shortPath(cwd) + " $ " + command + "\n");
+        output.setText(running.text);
+        jobs.put(job, running);
+        output.setOnLongClickListener(v -> {
+            killJob(job);
+            return true;
+        });
+        scrollDown();
+
+        JSONObject request = new JSONObject();
+        try {
+            request.put("command", command).put("job", job);
+            if (!cwd.isEmpty()) {
+                request.put("cwd", cwd);
+            }
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+        LINK.request("shell", request, response -> {
+            if (!response.optBoolean("ok")) {
+                jobs.remove(job);
+                String error = errorOf(response);
+                meta.setText(error);
+                meta.setTextColor(ERROR);
+                if (error.startsWith("no such directory")) {
+                    // The saved directory is gone; the next command starts in ~.
+                    prefs.edit().remove("shell_cwd").apply();
+                }
+            }
+        });
+    }
+
+    private void killJob(String job) {
+        if (!jobs.containsKey(job)) {
+            return;
+        }
+        JSONObject params = new JSONObject();
+        try {
+            params.put("job", job);
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+        LINK.request("shell.kill", params, response -> {
+            Job running = jobs.get(job);
+            if (running != null) {
+                running.meta.setText(response.optBoolean("ok") ? "stopping…" : errorOf(response));
+            }
+        });
+    }
+
+    @Override
+    public void onShellEvent(String name, JSONObject data) {
+        Job job = jobs.get(data.optString("job"));
+        if (job == null) {
+            return; // another client's job
+        }
+        if ("shell.output".equals(name)) {
+            if (job.truncated) {
+                return;
+            }
+            job.text.append(data.optString("data"));
+            if (job.text.length() > SHELL_VIEW_CAP) {
+                job.text.setLength(SHELL_VIEW_CAP);
+                job.text.append("\n[more output on the laptop, not shown]");
+                job.truncated = true;
+            }
+            job.output.setText(job.text);
+            scrollDown();
+        } else if ("shell.exit".equals(name)) {
+            jobs.remove(data.optString("job"));
+            job.output.setOnLongClickListener(null);
+            int code = data.optInt("code", -1);
+            String cwd = data.optString("cwd");
+            if (!cwd.isEmpty()) {
+                prefs.edit().putString("shell_cwd", cwd).apply();
+            }
+            StringBuilder meta = new StringBuilder();
+            meta.append(data.optBoolean("timed_out") ? "timed out" : "exit " + code)
+                    .append(" · ").append(formatMs(data.optLong("duration_ms")));
+            if (!cwd.isEmpty()) {
+                meta.append(" · ").append(shortPath(cwd));
+            }
+            job.meta.setText(meta);
+            job.meta.setTextColor(code == 0 ? MUTED : ERROR);
+            scrollDown();
+        }
+    }
+
+    /** Shows the laptop home as ~; the phone does not know its path, so match /home/<user>. */
+    private static String shortPath(String path) {
+        if (path.isEmpty()) {
+            return "~";
+        }
+        String[] parts = path.split("/", 4);
+        if (parts.length >= 3 && parts[1].equals("home")) {
+            return parts.length == 4 ? "~/" + parts[3] : "~";
+        }
+        return path;
+    }
+
+    private String idleHint() {
+        return prefs.getBoolean("shell_mode", false) ? "Laptop shell command" : "Ask FRIDAY";
+    }
+
+    // ------------------------------------------------------------------- voice
+
+    /** Uses the saved voice, else the most natural British one installed. */
+    private void applyVoice(String saved) {
+        List<Voice> voices = englishVoices();
+        Voice chosen = null;
+        for (Voice voice : voices) {
+            if (voice.getName().equals(saved)) {
+                chosen = voice;
+            }
+        }
+        for (int i = 0; chosen == null && i < BRITISH_VOICES.length; i++) {
+            for (Voice voice : voices) {
+                if (voice.getName().equals(BRITISH_VOICES[i])) {
+                    chosen = voice;
+                    break;
+                }
+            }
+        }
+        for (Voice voice : voices) {
+            if (chosen == null && voice.getLocale().getCountry().equals("GB")) {
+                chosen = voice;
+            }
+        }
+        if (chosen != null) {
+            tts.setVoice(chosen);
+        } else {
+            tts.setLanguage(Locale.UK);
+        }
+    }
+
+    /** Installed British, Irish and Australian voices, sorted by name. */
+    private List<Voice> englishVoices() {
+        List<Voice> result = new ArrayList<>();
+        java.util.Set<Voice> all = tts.getVoices();
+        if (all == null) {
+            return result;
+        }
+        for (Voice voice : all) {
+            Locale locale = voice.getLocale();
+            String country = locale.getCountry();
+            boolean wanted = locale.getLanguage().equals("en")
+                    && (country.equals("GB") || country.equals("IE") || country.equals("AU"));
+            if (wanted && !voice.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) {
+                result.add(voice);
+            }
+        }
+        Collections.sort(result, (a, b) -> a.getName().compareTo(b.getName()));
+        return result;
+    }
+
+    private void showVoices() {
+        if (!ttsReady) {
+            system("The phone's text-to-speech engine is not ready.", WARN);
+            return;
+        }
+        List<Voice> voices = englishVoices();
+        if (voices.isEmpty()) {
+            system("No British voices installed. Install Speech Services by Google voice data for English (UK).", WARN);
+            return;
+        }
+        String[] names = new String[voices.size()];
+        int current = -1;
+        Voice active = tts.getVoice();
+        for (int i = 0; i < names.length; i++) {
+            Voice voice = voices.get(i);
+            names[i] = voice.getName() + (voice.isNetworkConnectionRequired() ? " (online)" : "");
+            if (active != null && active.getName().equals(voice.getName())) {
+                current = i;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Phone voice")
+                .setSingleChoiceItems(names, current, (dialog, which) -> {
+                    Voice voice = voices.get(which);
+                    prefs.edit().putString("voice", voice.getName()).apply();
+                    tts.setVoice(voice);
+                    tts.speak("Hello, boss. FRIDAY here. All systems are running.",
+                            TextToSpeech.QUEUE_FLUSH, null, "voice-test");
+                })
+                .setPositiveButton("Done", null)
+                .show();
     }
 
     private void ask(String text) {
@@ -442,6 +828,7 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         if (speakHere.isChecked()) {
             speakSentences(ask.unspoken, true);
         }
+        turnSettled();
         StringBuilder meta = new StringBuilder(r.optString("tier", ""));
         if (ask.firstAt != 0) {
             meta.append(" · first ").append(formatMs(ask.firstAt - ask.sentAt));
@@ -474,11 +861,14 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         String chunk = buffer.substring(0, end).replaceAll("[*_`#>]", " ").trim();
         buffer.delete(0, end);
         if (!chunk.isEmpty()) {
-            tts.speak(chunk, TextToSpeech.QUEUE_ADD, null, "friday-" + (++utterance));
+            String id = "friday-" + (++utterance);
+            speaking.add(id);
+            tts.speak(chunk, TextToSpeech.QUEUE_ADD, null, id);
         }
     }
 
     private void stopSpeaking() {
+        speaking.clear();
         if (ttsReady) {
             tts.stop();
         }
@@ -495,6 +885,8 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
             return;
         }
         stopSpeaking();
+        WakeService.pauseForTurn();
+        conversation = true;
         if (recognizer == null) {
             recognizer = SpeechRecognizer.createSpeechRecognizer(this);
             recognizer.setRecognitionListener(new Listener());
@@ -511,7 +903,7 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
 
     private void setListening(boolean on) {
         listening = on;
-        mic.setText(on ? "■" : "🎤");
+        mic.setContentDescription(on ? "Stop listening" : "Speak");
         mic.setBackground(rounded(on ? ERROR : ACCENT, dp(28)));
         if (!on) {
             mic.setScaleX(1f);
@@ -521,6 +913,11 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
 
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        if (code == REQUEST_WAKE && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED && !prefs.getBoolean("wake", false)) {
+            setWake(true);
+            return;
+        }
         if (code == REQUEST_MIC && listenWhenAllowed) {
             listenWhenAllowed = false;
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
@@ -534,7 +931,7 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
     private final class Listener implements RecognitionListener {
         @Override
         public void onReadyForSpeech(Bundle params) {
-            input.setHint("Listening…");
+            input.setHint(shellMode.isChecked() ? "Listening (shell: review, then send)…" : "Listening…");
         }
 
         @Override
@@ -554,28 +951,51 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
 
         @Override
         public void onEndOfSpeech() {
-            input.setHint("Ask FRIDAY");
+            input.setHint(idleHint());
         }
 
         @Override
         public void onError(int error) {
             setListening(false);
-            input.setHint("Ask FRIDAY");
+            input.setHint(idleHint());
             if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT
                     && error != SpeechRecognizer.ERROR_CLIENT) {
                 system("Speech recognition error " + error, WARN);
             }
+            // Silence (or a failure) closes the conversation.
+            endConversation();
+            turnSettled();
         }
 
         @Override
         public void onResults(Bundle results) {
             setListening(false);
-            input.setHint("Ask FRIDAY");
+            input.setHint(idleHint());
             ArrayList<String> heard = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-            input.setText("");
-            if (heard != null && !heard.isEmpty() && !heard.get(0).trim().isEmpty()) {
-                ask(heard.get(0).trim());
+            String text = heard == null || heard.isEmpty() ? "" : heard.get(0).trim();
+            if (shellMode.isChecked()) {
+                // A misheard word in a shell command can delete things: the
+                // transcript waits in the field until you press send.
+                input.setText(text);
+                input.setSelection(input.getText().length());
+                endConversation();
+                turnSettled();
+                return;
             }
+            input.setText("");
+            String said = normalize(text);
+            if (said.isEmpty() || DISMISS.contains(said)) {
+                endConversation();
+                if (!said.isEmpty()) {
+                    system("Conversation ended.", MUTED);
+                }
+            } else {
+                if (THANKS.contains(said)) {
+                    endConversation();
+                }
+                ask(text);
+            }
+            turnSettled();
         }
 
         @Override
@@ -718,6 +1138,9 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
             prefs.edit().putBoolean(key, on).apply();
             if (!on && "speak_here".equals(key)) {
                 stopSpeaking();
+            }
+            if ("shell_mode".equals(key)) {
+                input.setHint(idleHint());
             }
         });
         box.setPadding(0, 0, dp(12), 0);

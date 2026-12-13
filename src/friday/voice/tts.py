@@ -73,10 +73,11 @@ class SynthesisTransport(Protocol):
     def synthesize(self, text: str) -> AsyncIterator[bytes]: ...
 
 
-# Aura-2 is Deepgram's newest TTS. Thalia is its featured voice for casual
-# assistant chat, and the bundled ack clips (voice/acks/SOURCE) are Thalia, so
-# replies and acks now share one voice.
-DEFAULT_TTS_VOICE = "aura-2-thalia-en"
+# Pandora is Aura-2's British female voice (smooth, calm), the closest Deepgram
+# has to FRIDAY from the films; Deepgram has no Irish female voice. The bundled
+# ack clips (voice/acks/SOURCE) are Pandora too, so replies and acks share one
+# voice.
+DEFAULT_TTS_VOICE = "aura-2-pandora-en"
 
 
 def env_tts_options() -> dict:

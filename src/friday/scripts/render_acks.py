@@ -32,6 +32,7 @@ import wave
 from pathlib import Path
 
 from friday.core.env import require_key
+from friday.voice.tts import DEFAULT_TTS_VOICE
 
 ACKS_DIR = Path(__file__).resolve().parent.parent / "voice" / "acks"
 TARGET_SAMPLE_RATE = 24000  # matches Deepgram Aura's default linear16 WAV output
@@ -125,7 +126,7 @@ def _duration_seconds(path: Path) -> float:
         return w.getnframes() / w.getframerate()
 
 
-def render_bank(engine: str, aura_model: str = "aura-2-thalia-en") -> None:
+def render_bank(engine: str, aura_model: str = DEFAULT_TTS_VOICE) -> None:
     ACKS_DIR.mkdir(parents=True, exist_ok=True)
     api_key = _require_api_key() if engine == "aura" else None
 
@@ -151,7 +152,7 @@ def main() -> int:
         "--engine", choices=("aura", "espeak-ng"), default="aura",
         help="TTS engine to render the bank with (default: aura, the production voice)",
     )
-    parser.add_argument("--aura-model", default="aura-2-thalia-en", help="Deepgram Aura voice model")
+    parser.add_argument("--aura-model", default=DEFAULT_TTS_VOICE, help="Deepgram Aura voice model")
     args = parser.parse_args()
 
     render_bank(args.engine, aura_model=args.aura_model)
