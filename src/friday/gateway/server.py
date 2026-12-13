@@ -432,15 +432,35 @@ class Gateway:
         if not isinstance(text, str) or not text.strip():
             raise ProtocolError(ErrorCode.BAD_REQUEST, "'text' must be a non-empty string")
         speak = bool(params.get("speak", False))
+        stream = bool(params.get("stream", False))
         lp = self._loop_ref()
         if lp is None:
             raise ProtocolError(ErrorCode.UNAVAILABLE, "voice loop not running")
         self._turns_served += 1
-        turn = await lp.ask(text, speak=speak)
+        if not stream:
+            turn = await lp.ask(text, speak=speak)
+        else:
+            # `ask.delta` events go to this client alone, in token order, and
+            # all of them before the response frame. Frames on one socket are
+            # handled one at a time, so a delta always belongs to the ask in
+            # flight and needs no request id.
+            tokens: asyncio.Queue[str | None] = asyncio.Queue()
+
+            async def _pump() -> None:
+                while (token := await tokens.get()) is not None:
+                    await self._safe_send(client, event("ask.delta", {"text": token}))
+
+            sender = asyncio.create_task(_pump())
+            try:
+                turn = await lp.ask(text, speak=speak, on_text=tokens.put_nowait)
+            finally:
+                tokens.put_nowait(None)
+                await sender
         return {
             "tier": getattr(turn, "tier", "") or "",
             "reply": getattr(turn, "reply", ""),
             "error": getattr(turn, "error", "") or "",
+            "action": getattr(turn, "action", "") or "",
         }
 
 

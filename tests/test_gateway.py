@@ -226,6 +226,27 @@ def test_ask_drives_a_turn_through_the_loop():
 
 
     asyncio.run(_run())
+def test_streamed_ask_sends_deltas_in_order_before_the_reply():
+    class StreamingLoop(FakeLoop):
+        async def ask(self, text, *, speak=True, on_text=None):
+            for token in ("It is ", "main", "."):
+                on_text(token)
+                await asyncio.sleep(0)
+            return FakeTurn()
+
+    async def _run():
+        gateway, url = await _serve(StreamingLoop())
+        try:
+            async with GatewayClient(url, TOKEN) as client:
+                await client.connect()
+                reply = await client.request("ask", {"text": "branch?", "stream": True})
+                assert reply["ok"], reply
+                deltas = [d["text"] for name, d in client.events if name == "ask.delta"]
+                assert deltas == ["It is ", "main", "."]
+        finally:
+            await gateway.stop()
+
+    asyncio.run(_run())
 def test_ask_rejects_empty_text():
     async def _run():
         gateway, url = await _serve(FakeLoop())

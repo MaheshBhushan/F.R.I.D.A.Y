@@ -446,6 +446,22 @@ def test_no_speak_still_drains_the_stream(tmp_path):
     assert "task_complete" in turn.stages
 
 
+def test_text_ask_streams_reply_tokens_and_skips_laptop_ack_when_silent(tmp_path):
+    lp, _, played, output = _build(
+        tmp_path,
+        transcript_events=[],
+        llm_turns=[ScriptedTurn(tokens=("Two ", "PRs ", "open. "))],
+    )
+    tokens: list[str] = []
+    turn = asyncio.run(
+        lp.ask("summarize my open pull requests", speak=False, on_text=tokens.append)
+    )
+    assert tokens == ["Two ", "PRs ", "open. "]
+    assert turn.reply == "Two PRs open. "
+    assert played == []
+    assert output.written == 0
+
+
 def test_interim_is_used_when_no_final_arrives(tmp_path):
     """Observed live: run_utterance can close on its MAX_WAIT_MS cap with a
     complete interim and no final. Dropping it loses the turn silently."""

@@ -28,6 +28,7 @@ The key design choice is a three-tier router. Reflexes and machine-state queries
 - Optional read-only Outlook calendar and inbox questions through Microsoft Graph, answered by voice
 - Microphone arbitration that yields to calls, meetings, and recording apps
 - Authenticated local WebSocket gateway and scriptable CLI
+- [Android app](#android-app) that asks the laptop's FRIDAY over Tailscale, with streamed replies spoken on the phone
 - Direct daemon mode or systemd user-service operation
 - Structured latency spans with a `friday stats` percentile report, and an offline test suite with fake service transports
 - Optional [local runtime dashboard](docs/runtime-dashboard.md) with span percentiles and automatic slow/missing-response alerts
@@ -372,6 +373,34 @@ A `[ytmx]` table also turns on these music features:
 - The wake-free follow-up window does not open while music plays, so FRIDAY does not answer the song.
 - The world state includes the current song, so the model can read an unclear command as a player control.
 
+## Android app
+
+`android/` holds a small native app (Java, no Gradle, about 35 KB). You type or speak a request on the phone. The laptop's FRIDAY answers through the gateway, so the phone gets the same router, tools, CLIs and memory as the voice loop. The reply streams in and the phone speaks it sentence by sentence while it arrives.
+
+- One socket stays open while the app runs, so a request costs one round trip. It reconnects at once after a network change.
+- Speech recognition and the voice run on the phone (Android `SpeechRecognizer`, preferring on-device, and `TextToSpeech`). "Speak on laptop" also plays the reply through the laptop.
+- A turn asked with "Speak on laptop" off plays no acknowledgement on the laptop either.
+- The Quick Settings tile "FRIDAY" opens the app already listening. The app also answers the Android assist and voice-command intents.
+- Each reply shows its tier, the time to the first token and the total time.
+
+The gateway stays bound to `127.0.0.1`. Tailscale forwards the laptop's tailnet port to it, so only tailnet devices that hold the token can reach it:
+
+```bash
+sudo tailscale serve --bg --tcp 8766 tcp://127.0.0.1:8766
+```
+
+Build and install (the script expects a JDK and the SDK's `platforms;android-35` and `build-tools;35.0.0` under `~/.local/share/android-dev`, or `JAVA_HOME` and `ANDROID_HOME`):
+
+```bash
+android/build.sh
+adb install -r android/build/friday.apk
+# Provision host and token without typing the token on the phone:
+printf 'am start -n lol.mahesh.friday/.MainActivity --es host %s --es token %s\n' \
+  "$(tailscale ip -4)" "$(cat ~/.friday/gateway-token)" | adb shell
+```
+
+The gateway protocol is version 2: `ask` with `"stream": true` sends `ask.delta` events before its reply. Version 1 clients are unaffected.
+
 ## Safety model
 
 Tool names are explicitly allowlisted and mapped to a risk level:
@@ -384,7 +413,7 @@ Tool names are explicitly allowlisted and mapped to a risk level:
 | Destructive | Runs automatically |
 | Unknown | Default denial |
 
-The gateway binds to `127.0.0.1` by default and requires a token. Sensitive `/proc` paths are blocked, command arguments are sanitised, and web queries resembling credentials or local-data dumps are rejected before network access.
+The gateway binds to `127.0.0.1` by default and requires a token. The phone reaches it only through `tailscale serve`. Sensitive `/proc` paths are blocked, command arguments are sanitised, and web queries resembling credentials or local-data dumps are rejected before network access.
 
 ## Repository structure
 
@@ -405,6 +434,7 @@ src/friday/
 tests/           automated test suite with fake service transports
 training/        resumable custom wake-word training pipeline
 deploy/          systemd user-service template
+android/         phone client for the gateway (build.sh, no Gradle)
 ```
 
 ## Configuration

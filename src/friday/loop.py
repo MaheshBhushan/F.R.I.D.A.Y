@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import contextvars
 import os
 import re
 import sys
@@ -141,6 +142,22 @@ class _Prefetch:
 async def _one_token(text: str) -> Any:
     """Token stream from a finished sentence, for `_speak_stream`."""
     yield text
+
+
+# Receives each reply token of the current text turn (`ask(on_text=)`), so a
+# remote client can show and speak the reply while it streams. A context
+# variable rather than an attribute: a voice turn running in its own task at
+# the same moment must not leak its tokens to the phone that asked.
+_TEXT_SINK: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
+    "friday_text_sink", default=None
+)
+
+
+async def _tee(stream: Any, sink: Callable[[str], None]) -> Any:
+    """Pass each token through to `sink` as it is consumed."""
+    async for token in stream:
+        sink(token)
+        yield token
 
 
 @dataclass
@@ -913,6 +930,10 @@ class VoiceLoop:
 
     async def _play(self, name: str, span: TurnSpan) -> None:
         """Play an ack off the event loop; play_ack blocks on time.sleep."""
+        if not self._speak_enabled:
+            # A silent turn (a phone asking with speak=False) must not chime
+            # on the laptop speaker either.
+            return
         previous = self.audio_state
         self._ack_cancel.clear()
         self._set_audio_state(AudioTurnState.SPEAKING, turn=span.turn_id)
@@ -988,6 +1009,9 @@ class VoiceLoop:
     async def _speak_stream(
         self, stream, span: TurnSpan, turn: Turn, ack_task: asyncio.Task | None
     ) -> None:
+        sink = _TEXT_SINK.get()
+        if sink is not None:
+            stream = _tee(stream, sink)
         if not self._speak_enabled or self._tts_factory is None:
             # Still drain the stream: it is what drives tool calls and spans.
             async for _ in stream:
@@ -1021,7 +1045,13 @@ class VoiceLoop:
 
     # -- text entry points (gateway / CLI) --------------------------------
 
-    async def ask(self, transcript: str, *, speak: bool = True) -> Turn:
+    async def ask(
+        self,
+        transcript: str,
+        *,
+        speak: bool = True,
+        on_text: Callable[[str], None] | None = None,
+    ) -> Turn:
         """Run one full turn from text, as if it had just been transcribed.
 
         Skips wake word and STT but goes through the real router, brain and
@@ -1031,6 +1061,8 @@ class VoiceLoop:
         The turn is appended to `self.turns` and its span written, exactly as a
         spoken turn would be -- a text turn that stayed invisible to the
         latency records would quietly corrupt the percentiles.
+
+        `on_text` receives each reply token as it is produced, before speech.
         """
         async with self._text_lock:
             span = TurnSpan("pending")
@@ -1039,6 +1071,7 @@ class VoiceLoop:
             turn = Turn(turn_id=span.turn_id, transcript=transcript)
             previous = self._speak_enabled
             self._speak_enabled = speak and previous
+            sink_token = _TEXT_SINK.set(on_text)
             try:
                 await self._respond(transcript, span, turn)
             except asyncio.CancelledError:
@@ -1049,6 +1082,7 @@ class VoiceLoop:
                 turn.error = repr(exc)
             finally:
                 self._speak_enabled = previous
+                _TEXT_SINK.reset(sink_token)
                 self._finish_turn(turn, span)
             return turn
 

@@ -36,7 +36,8 @@ DEFAULT_GATEWAY_PORT = 8766
 # how a client learns it must upgrade instead of failing in some subtler way
 # halfway through a session.
 PROTOCOL_MIN = 1
-PROTOCOL_MAX = 1
+# 2: `ask` takes `stream: true` and sends `ask.delta` events before its reply.
+PROTOCOL_MAX = 2
 
 
 class ErrorCode(str, Enum):
