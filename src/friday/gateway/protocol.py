@@ -38,7 +38,8 @@ DEFAULT_GATEWAY_PORT = 8766
 PROTOCOL_MIN = 1
 # 2: `ask` takes `stream: true` and sends `ask.delta` events before its reply.
 # 3: `shell` and `shell.kill`, with `shell.output` and `shell.exit` events.
-PROTOCOL_MAX = 3
+# 4: `voice.hold`, and `agent.done` when a delegated coding agent finishes.
+PROTOCOL_MAX = 4
 
 
 class ErrorCode(str, Enum):

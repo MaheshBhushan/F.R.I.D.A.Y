@@ -33,6 +33,9 @@ RISK: dict[str, Risk] = {
     "list_processes": Risk.READ_ONLY,
     "read_log": Risk.READ_ONLY,
     "run_readonly_command": Risk.READ_ONLY,
+    # Any command at all, as the user. Runs under FRIDAY_AUTO_APPROVE like the
+    # other non-auto tiers, and never after the turn read mail or files.
+    "run_command": Risk.DESTRUCTIVE,
     "open_app": Risk.SAFE_REVERSIBLE,
     "install_package": Risk.MACHINE_MODIFYING,
     "delete_path": Risk.DESTRUCTIVE,

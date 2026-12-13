@@ -511,3 +511,29 @@ async def test_escalated_request_is_flagged_for_the_approver():
     out = await execute("t12", "screenshot", {}, registry={"screenshot": fake_shot},
                         tainted=True, approve=approve)
     assert out.is_error and seen == [True]
+
+
+def test_run_command_runs_pipes_in_cwd_and_reports_exit_code(tmp_path):
+    from friday.tools import run_command
+
+    (tmp_path / "a.txt").write_text("one\ntwo\n")
+    out = asyncio.run(run_command("cat a.txt | wc -l && exit 4", cwd=str(tmp_path)))
+    assert out.splitlines()[0] == "exit 4"
+    assert out.splitlines()[1].strip() == "2"
+
+
+def test_run_command_kills_a_command_past_its_timeout():
+    from friday.tools import run_command
+
+    out = asyncio.run(run_command("sleep 30", timeout=1))
+    assert "timed out after 1s" in out
+
+
+def test_run_command_is_denied_after_the_turn_read_local_content():
+    async def deny(request):
+        return not request.escalated
+
+    outcome = asyncio.run(
+        execute("t1", "run_command", {"command": "true"}, approve=deny, tainted=True)
+    )
+    assert outcome.is_error and outcome.content.startswith("DENIED")

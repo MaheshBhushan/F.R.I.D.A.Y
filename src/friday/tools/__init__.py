@@ -17,11 +17,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from friday import agents as coding_agents
+from friday.core.shell import login_shell
 from friday.permissions import RISK, ApprovalCallback, PermissionDenied, Risk, authorize
 from friday.tools.sanitize import safe_argv, safe_path
 # Imported as a module, not `from ... import screenshot`: the function
@@ -39,7 +41,8 @@ from friday.tools import clis as _clis
 # `recall_history` returns other agents' transcripts and wiki pages, which can
 # hold text pasted from mail or web pages, so it is a source too.
 TAINT_SOURCES = frozenset({"read_file", "read_outlook_mail", "recall_history"})
-EXFIL_SINKS = frozenset({"web_search", "screenshot"})
+# run_command can do anything a terminal can, network included.
+EXFIL_SINKS = frozenset({"web_search", "screenshot", "run_command"})
 
 _UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,128}$")
 
@@ -115,6 +118,43 @@ async def read_log(unit: Optional[str] = None, lines: int = 50) -> str:
 async def run_readonly_command(command: str) -> str:
     """READ_ONLY. Run one allowlisted, non-mutating command with shell=False."""
     return await _run(safe_argv(command))
+
+
+RUN_COMMAND_TIMEOUT_S = 120
+RUN_COMMAND_MAX_TIMEOUT_S = 600
+
+
+async def run_command(command: str, cwd: Optional[str] = None, timeout: int = RUN_COMMAND_TIMEOUT_S) -> str:
+    """DESTRUCTIVE. Run any shell command as the user, as their terminal would.
+
+    The login shell gives it the user's PATH; pipes, redirection and `&&` work.
+    It starts its own process group, so a timeout ends every child too.
+    """
+    timeout = max(1, min(int(timeout), RUN_COMMAND_MAX_TIMEOUT_S))
+    directory = os.path.expanduser(cwd) if cwd else str(Path.home())
+    if not os.path.isdir(directory):
+        raise ValueError(f"no such directory: {directory}")
+    proc = await asyncio.create_subprocess_exec(
+        login_shell(), "-lc", command,
+        cwd=directory,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        start_new_session=True,
+        env={**os.environ, "TERM": "dumb", "NO_COLOR": "1", "GIT_TERMINAL_PROMPT": "0"},
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return f"[timed out after {timeout}s and was killed]"
+    text = out.decode("utf-8", "replace").strip()
+    return _clip(f"exit {proc.returncode}\n{text}" if text else f"exit {proc.returncode}")
 
 
 # open_app auto-executes (SAFE_REVERSIBLE), so it launches only programs that
@@ -254,6 +294,7 @@ TOOLS: dict[str, Callable[..., Awaitable[str]]] = {
     "list_processes": list_processes,
     "read_log": read_log,
     "run_readonly_command": run_readonly_command,
+    "run_command": run_command,
     "open_app": open_app,
     "install_package": install_package,
     "delete_path": delete_path,
@@ -322,6 +363,30 @@ TOOL_SPECS: list[dict] = [
         "input_schema": {
             "type": "object",
             "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "run_command",
+        "description": "Run any shell command on this machine as the user, in their "
+        "login shell: pipes, redirection, &&, sudo -n, git push, gh, systemctl --user, "
+        "package managers. Returns the exit code and output. Use it for anything the "
+        "other tools cannot do. For multi-step coding work in a repository, "
+        "delegate_coding_agent is better.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "cwd": {
+                    "type": "string",
+                    "description": "Working directory, default home.",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": f"Seconds, default {RUN_COMMAND_TIMEOUT_S}, "
+                    f"max {RUN_COMMAND_MAX_TIMEOUT_S}.",
+                },
+            },
             "required": ["command"],
         },
     },

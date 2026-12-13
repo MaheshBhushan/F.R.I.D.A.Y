@@ -383,7 +383,9 @@ A `[ytmx]` table also turns on these music features:
 - The Quick Settings tile "FRIDAY" opens the app already listening. The app also answers the Android assist and voice-command intents.
 - Each reply shows its tier, the time to the first token and the total time.
 - Shell mode runs commands on the laptop as your user, like an ssh session: the "Shell" switch, or a `$ ` prefix on one message. Output streams in; long-press a running command to stop it. `cd` carries over to the next command. A spoken command waits in the text field until you press send. Each command has a 10-minute limit, and the gateway log records every command.
-- The wake word runs on the phone too: "Friday" and "Hey Friday", with the laptop's own models, thresholds, Silero VAD gate and 3-frame debounce. `WakeDetector.java` ports openWakeWord's streaming pipeline to ONNX Runtime; on the laptop's `~/.friday/wake-tune` recordings its scores match the Python detector to four decimals. Turn it on in the menu ("Wake word: turn on"). It runs as a foreground service with a microphone notification and opens FRIDAY listening, also over the lock screen. The shell, settings and history stay behind the lock.
+- The wake word runs on the phone too: "Friday" and "Hey Friday", with the laptop's own models, thresholds, Silero VAD gate and 3-frame debounce. `WakeDetector.java` ports openWakeWord's streaming pipeline to ONNX Runtime; on the laptop's `~/.friday/wake-tune` recordings its scores match the Python detector to four decimals. Turn it on in the menu ("Wake word: turn on"). It runs as a foreground service with a microphone notification and opens FRIDAY listening, also over the lock screen, with full access there.
+- While the phone holds a conversation it calls `voice.hold`, and the laptop's voice loop drops its own turns. Near both devices, one spoken request runs once.
+- When a coding agent FRIDAY started finishes, the phone shows and speaks its summary (`agent.done`).
 - A voice turn opens a conversation, like the laptop's follow-up window: after each reply FRIDAY listens again without the wake word. Silence, "stop", "that's all", "bye" or leaving the app ends it; "thanks" is answered and then ends it. Replies keep context because the laptop's session memory holds the recent turns from the laptop and the phone together.
 - The phone speaks with Google's on-device British voice (`en-gb-x-gbc-local` when installed). The menu's "Voice" item lists the British, Irish and Australian voices and plays a sample.
 
@@ -405,7 +407,7 @@ printf 'am start -n lol.mahesh.friday/.MainActivity --es host %s --es token %s\n
 adb shell 'appops set lol.mahesh.friday SYSTEM_ALERT_WINDOW allow; dumpsys deviceidle whitelist +lol.mahesh.friday'
 ```
 
-The gateway protocol is version 3. In version 2, `ask` with `"stream": true` sends `ask.delta` events before its reply. Version 3 adds `shell` (`command`, optional `cwd`, `job`, `timeout`) and `shell.kill`, which broadcast `shell.output` and `shell.exit` events. Older clients are unaffected.
+The gateway protocol is version 4. In version 2, `ask` with `"stream": true` sends `ask.delta` events before its reply. Version 3 adds `shell` (`command`, optional `cwd`, `job`, `timeout`) and `shell.kill`, which broadcast `shell.output` and `shell.exit` events. Version 4 adds `voice.hold` (`seconds`, 0 releases) and the `agent.done` event. Older clients are unaffected.
 
 ## Safety model
 
@@ -418,6 +420,8 @@ Tool names are explicitly allowlisted and mapped to a risk level:
 | Machine-modifying | Runs automatically |
 | Destructive | Runs automatically |
 | Unknown | Default denial |
+
+`run_command` gives the model a full shell as the user (destructive tier, auto-approved under `FRIDAY_AUTO_APPROVE`), so a request such as "push my commits" or "create a private repo" runs instead of being refused. Within a request that already read a file, mail or session history it counts as a way to send data out, and the systemd service denies it; ask again in a new request.
 
 The gateway binds to `127.0.0.1` by default and requires a token. The phone reaches it only through `tailscale serve`. The gateway's `shell` method gives full shell access as your user to anyone who holds the token. Sensitive `/proc` paths are blocked, command arguments are sanitised, and web queries resembling credentials or local-data dumps are rejected before network access.
 

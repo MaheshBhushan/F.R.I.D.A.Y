@@ -26,11 +26,18 @@ import contextlib
 import os
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from friday import agents
 from friday.core.paths import FRIDAY_HOME, PROJECT_ROOT
+
+# Called with each settled session's summary (agent, project, session, status,
+# summary). The gateway forwards it, so work started from the phone reports
+# back to the phone.
+DONE_SUBSCRIBERS: list[Callable[[dict], None]] = []
+
 
 CONFIG_PATH = Path(os.environ.get("FRIDAY_PROJECTS", FRIDAY_HOME / "projects.toml"))
 DISABLE_ENV = "FRIDAY_DELEGATE"

@@ -36,7 +36,6 @@ import asyncio
 import codecs
 import contextlib
 import os
-import pwd
 import re
 import signal
 import time
@@ -44,7 +43,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from friday import delegate
 from friday.core import events
+from friday.core.shell import login_shell
 from friday.gateway import auth as gauth
 from friday.gateway.protocol import (
     DEFAULT_GATEWAY_PORT,
@@ -86,14 +87,6 @@ SHELL_KILL_GRACE_S = 3.0
 # After the shell exits, a background child can keep its pipes open forever.
 SHELL_DRAIN_S = 1.0
 _JOB_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-
-
-def _login_shell() -> str:
-    with contextlib.suppress(KeyError):
-        shell = pwd.getpwuid(os.getuid()).pw_shell
-        if shell and os.access(shell, os.X_OK) and not shell.endswith("fish"):
-            return shell
-    return "/bin/bash"
 
 
 @dataclass
@@ -153,6 +146,7 @@ class Gateway:
             "ask": self._m_ask,
             "shell": self._m_shell,
             "shell.kill": self._m_shell_kill,
+            "voice.hold": self._m_voice_hold,
         }
 
     # ---------------------------------------------------------------- lifecycle
@@ -166,6 +160,7 @@ class Gateway:
 
         self._async_loop = asyncio.get_running_loop()
         indicator.subscribe(self._on_indicator)
+        delegate.DONE_SUBSCRIBERS.append(self._on_agent_done)
         self._server = await websockets.serve(
             self._handle, self.host, self.port, ping_interval=20, ping_timeout=20
         )
@@ -173,6 +168,8 @@ class Gateway:
 
     async def stop(self) -> None:
         indicator.unsubscribe(self._on_indicator)
+        with contextlib.suppress(ValueError):
+            delegate.DONE_SUBSCRIBERS.remove(self._on_agent_done)
         for proc in list(self._jobs.values()):
             _signal_group(proc, signal.SIGKILL)
         if self._server is not None:
@@ -210,6 +207,17 @@ class Gateway:
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(
                 lambda: asyncio.ensure_future(self.broadcast("state.changed", payload))
+            )
+
+    def _on_agent_done(self, info: dict[str, Any]) -> None:
+        """A delegated coding-agent session finished: tell every client, so a
+        task started from the phone reports back to the phone."""
+        loop = self._async_loop
+        if loop is None or loop.is_closed():
+            return
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(self.broadcast("agent.done", dict(info)))
             )
 
     async def broadcast(self, name: str, data: dict[str, Any]) -> None:
@@ -494,6 +502,19 @@ class Gateway:
         }
 
 
+    async def _m_voice_hold(self, client: Client, params: dict) -> dict:
+        """Another device holds the conversation: the laptop's voice loop drops
+        its own turns until the hold ends, so one spoken request near both runs
+        once. `seconds: 0` releases the hold."""
+        seconds = params.get("seconds")
+        if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or not 0 <= seconds <= 600:
+            raise ProtocolError(ErrorCode.BAD_REQUEST, "seconds must be 0..600")
+        lp = self._loop_ref()
+        if lp is None:
+            raise ProtocolError(ErrorCode.UNAVAILABLE, "voice loop not running")
+        lp.hold_voice(float(seconds))
+        return {"held_s": float(seconds)}
+
     async def _m_shell(self, client: Client, params: dict) -> dict:
         """Run a shell command on this machine and stream its output.
 
@@ -526,7 +547,7 @@ class Gateway:
         script = f"{command}\n__friday_rc=$?\npwd >&{cwd_write} 2>/dev/null\nexit $__friday_rc"
         try:
             proc = await asyncio.create_subprocess_exec(
-                _login_shell(), "-lc", script,
+                login_shell(), "-lc", script,
                 cwd=cwd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,

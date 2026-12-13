@@ -89,14 +89,9 @@ RestartSec=3
 KillSignal=SIGINT
 TimeoutStopSec=15
 
-# Hardening. Kept modest on purpose: audio needs the session, so the aggressive
-# sandboxing options would break capture rather than secure it.
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictSUIDSGID=yes
+# No sandboxing: FRIDAY's run_command tool and the gateway's shell act for the
+# user, so they need sudo, the real /tmp and the whole machine, exactly as a
+# terminal has them. NoNewPrivileges alone made every `sudo` fail.
 MemoryMax=2G
 
 [Install]

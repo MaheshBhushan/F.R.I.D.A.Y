@@ -280,6 +280,32 @@ def test_wake_prefix_is_stripped_only_from_voice_turns(tmp_path):
     assert routed == ["what's running", "fridaywhat is running"]
 
 
+def test_held_voice_drops_the_laptop_turn_until_released(tmp_path):
+    """The phone holds the conversation: the laptop transcribes the same words
+    but must not run them a second time."""
+    lp, detector, _, _ = _build(
+        tmp_path, transcript_events=[_final("push my commits to github")]
+    )
+    routed: list[str] = []
+
+    async def _record(transcript, span, turn):
+        routed.append(transcript)
+
+    lp._respond = _record
+
+    async def _run():
+        lp.hold_voice(30)
+        held = await lp.handle_detection(detector.start())
+        lp.hold_voice(0)
+        released = await lp.handle_detection(detector.start())
+        return held, released
+
+    held, released = asyncio.run(_run())
+    assert held.transcript == "push my commits to github"
+    assert routed == ["push my commits to github"]
+    assert released.transcript == "push my commits to github"
+
+
 def test_wake_only_transcript_is_never_routed(tmp_path):
     lp, detector, _, _ = _build(
         tmp_path, transcript_events=[_final("Okay Friday!")]

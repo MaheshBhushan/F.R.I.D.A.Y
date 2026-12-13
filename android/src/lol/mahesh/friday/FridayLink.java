@@ -30,7 +30,8 @@ final class FridayLink {
 
         void onFridayState(String state);
 
-        void onShellEvent(String name, JSONObject data);
+        /** shell.output, shell.exit and agent.done. */
+        void onEvent(String name, JSONObject data);
     }
 
     interface Reply {
@@ -39,7 +40,7 @@ final class FridayLink {
 
     static final String VERSION = "0.1.0";
     private static final int PROTOCOL_MIN = 1;
-    private static final int PROTOCOL_MAX = 3;
+    private static final int PROTOCOL_MAX = 4;
     private static final int CONNECT_TIMEOUT_MS = 4000;
     // The gateway pings every 20 s, so a silent minute means a dead path.
     private static final int READ_TIMEOUT_MS = 45000;
@@ -269,11 +270,11 @@ final class FridayLink {
                         l.onDelta(text);
                     }
                 });
-            } else if (name.startsWith("shell.")) {
+            } else if (name.startsWith("shell.") || "agent.done".equals(name)) {
                 post(() -> {
                     Listener l = listener;
                     if (l != null) {
-                        l.onShellEvent(name, data);
+                        l.onEvent(name, data);
                     }
                 });
             } else if ("state.changed".equals(name)) {

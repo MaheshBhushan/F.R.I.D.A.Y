@@ -153,6 +153,14 @@ _TEXT_SINK: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.C
 )
 
 
+# True inside a text turn asked with speak=False (a phone asking quietly): its
+# acks must not chime on the laptop. --no-speak still plays acks, so this is a
+# per-turn flag and not `_speak_enabled`.
+_SILENT_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "friday_silent_turn", default=False
+)
+
+
 async def _tee(stream: Any, sink: Callable[[str], None]) -> Any:
     """Pass each token through to `sink` as it is consumed."""
     async for token in stream:
@@ -251,6 +259,9 @@ class VoiceLoop:
         # session finishing after the turn closed is neither collected nor
         # double-spoken.
         self._delegate_tasks: set[asyncio.Task] = set()
+        # Until this monotonic time another device (the phone) holds the
+        # conversation, and this loop drops its own voice turns. See hold_voice.
+        self._voice_hold_until = 0.0
 
     # -- audio in ---------------------------------------------------------
 
@@ -503,11 +514,15 @@ class VoiceLoop:
             )
             turn.transcript = normalized
             self._set_audio_state(AudioTurnState.PROCESSING, turn=span.turn_id)
-            if normalized.strip():
+            if self._voice_held():
+                # The phone heard the same words and is answering them.
+                events.emit("turn", "yielded", turn=span.turn_id, why="voice held by another device")
+            elif normalized.strip():
                 await self._respond(normalized, span, turn)
+                follow_up = True
             else:
                 events.emit("turn", "wake-only", turn=span.turn_id)
-            follow_up = True
+                follow_up = True
         except asyncio.CancelledError:
             # Microphone preemption (or shutdown). The utterance is incomplete
             # and is discarded, never resumed: finishing "...delete the old"
@@ -636,6 +651,8 @@ class VoiceLoop:
     async def _follow_up_window(self) -> None:
         """Listen for wake-free turns until suspended or explicitly cancelled."""
         while self.audio_state is not AudioTurnState.SUSPENDED:
+            if self._voice_held():
+                break  # the phone took the conversation
             if await self._music_playing():
                 break  # a song in the room is not a follow-up question
             assert self._capture is not None
@@ -660,6 +677,9 @@ class VoiceLoop:
                     self._stt_subscription = None
             transcript = _normalize_wake_transcript(transcript)
             span.mark("transcript_normalized")
+            if self._voice_held():
+                events.emit("turn", "yielded", turn=span.turn_id, why="voice held by another device")
+                break
             if not transcript.strip():
                 continue
             turn = Turn(turn_id=span.turn_id, transcript=transcript)
@@ -902,6 +922,16 @@ class VoiceLoop:
             return
         line = delegate.summary(result)
         events.emit("delegate", "settled", session=session, status=result.get("status"))
+        done = {
+            "agent": delegation.agent,
+            "project": Path(delegation.cwd).name,
+            "session": session,
+            "status": result.get("status") or "",
+            "summary": line,
+        }
+        for subscriber in list(delegate.DONE_SUBSCRIBERS):
+            with contextlib.suppress(Exception):
+                subscriber(done)
         self._remember_delegation(delegation, f"{delegation.agent} session: {line}", 0.7)
         if not self._speak_enabled or not await self._wait_idle(ANNOUNCE_IDLE_WAIT_S):
             return
@@ -930,9 +960,7 @@ class VoiceLoop:
 
     async def _play(self, name: str, span: TurnSpan) -> None:
         """Play an ack off the event loop; play_ack blocks on time.sleep."""
-        if not self._speak_enabled:
-            # A silent turn (a phone asking with speak=False) must not chime
-            # on the laptop speaker either.
+        if _SILENT_TURN.get():
             return
         previous = self.audio_state
         self._ack_cancel.clear()
@@ -1072,6 +1100,7 @@ class VoiceLoop:
             previous = self._speak_enabled
             self._speak_enabled = speak and previous
             sink_token = _TEXT_SINK.set(on_text)
+            silent_token = _SILENT_TURN.set(not speak)
             try:
                 await self._respond(transcript, span, turn)
             except asyncio.CancelledError:
@@ -1083,8 +1112,22 @@ class VoiceLoop:
             finally:
                 self._speak_enabled = previous
                 _TEXT_SINK.reset(sink_token)
+                _SILENT_TURN.reset(silent_token)
                 self._finish_turn(turn, span)
             return turn
+
+    def hold_voice(self, seconds: float) -> None:
+        """Let another device own the conversation for `seconds` (0 releases).
+
+        The phone and the laptop both hear "Friday" when they are in one room.
+        While the phone holds the conversation, this loop still transcribes
+        but drops the turn, so one request runs once.
+        """
+        self._voice_hold_until = time.monotonic() + seconds if seconds > 0 else 0.0
+        events.emit("voice", "held" if seconds > 0 else "released", seconds=seconds)
+
+    def _voice_held(self) -> bool:
+        return time.monotonic() < self._voice_hold_until
 
     async def say(self, text: str) -> None:
         """Speak `text` out loud with no routing and no LLM.

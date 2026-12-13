@@ -20,7 +20,6 @@ import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
-import android.app.KeyguardManager;
 import android.speech.tts.Voice;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -110,6 +109,9 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
     // quiet, say "stop", or leave the app.
     private boolean conversation;
     private boolean visible;
+    private boolean laptopHeld;
+    // Renewed at every listen, so it outlasts the longest pause between turns.
+    private static final int VOICE_HOLD_S = 90;
     private final java.util.Set<String> speaking = new java.util.HashSet<>();
     private boolean listenWhenAllowed;
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -359,10 +361,6 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
     }
 
     private void showMenu(View anchor) {
-        if (getSystemService(KeyguardManager.class).isKeyguardLocked()) {
-            system("Unlock the phone for settings and history.", WARN);
-            return;
-        }
         PopupMenu menu = new PopupMenu(this, anchor);
         menu.getMenu().add("Laptop health");
         menu.getMenu().add("Recent turns");
@@ -474,12 +472,6 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
             return;
         }
         boolean shell = text.startsWith("$ ") || shellMode.isChecked();
-        if (shell && getSystemService(KeyguardManager.class).isKeyguardLocked()) {
-            // The wake word opens FRIDAY over the lock screen; the shell stays
-            // behind the lock.
-            system("Unlock the phone to use the shell.", WARN);
-            return;
-        }
         input.setText("");
         if (text.startsWith("$ ")) {
             runShell(text.substring(2).trim());
@@ -528,7 +520,26 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
             }, 250);
             return;
         }
+        holdLaptopVoice(0);
         WakeService.resumeAfterTurn();
+    }
+
+    /**
+     * Tells the laptop the phone holds the conversation, so its own voice loop
+     * drops the same words instead of running them a second time. 0 releases.
+     */
+    private void holdLaptopVoice(int seconds) {
+        if (seconds == 0 && !laptopHeld) {
+            return;
+        }
+        laptopHeld = seconds > 0;
+        JSONObject params = new JSONObject();
+        try {
+            params.put("seconds", seconds);
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+        LINK.request("voice.hold", params, null);
     }
 
     private void endConversation() {
@@ -624,7 +635,11 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
     }
 
     @Override
-    public void onShellEvent(String name, JSONObject data) {
+    public void onEvent(String name, JSONObject data) {
+        if ("agent.done".equals(name)) {
+            onAgentDone(data);
+            return;
+        }
         Job job = jobs.get(data.optString("job"));
         if (job == null) {
             return; // another client's job
@@ -659,6 +674,23 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
             job.meta.setTextColor(code == 0 ? MUTED : ERROR);
             scrollDown();
         }
+    }
+
+    /** A coding agent FRIDAY started (from here or the laptop) finished. */
+    private void onAgentDone(JSONObject data) {
+        String line = capitalize(data.optString("agent")) + " finished on " + data.optString("project")
+                + ". " + data.optString("summary");
+        system(line, ACCENT);
+        // Not while listening: the phone would hear its own voice as a request.
+        if (speakHere.isChecked() && ttsReady && !listening) {
+            String id = "agent-" + (++utterance);
+            speaking.add(id);
+            tts.speak(line, TextToSpeech.QUEUE_ADD, null, id);
+        }
+    }
+
+    private static String capitalize(String word) {
+        return word.isEmpty() ? word : Character.toUpperCase(word.charAt(0)) + word.substring(1);
     }
 
     /** Shows the laptop home as ~; the phone does not know its path, so match /home/<user>. */
@@ -887,6 +919,7 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         stopSpeaking();
         WakeService.pauseForTurn();
         conversation = true;
+        holdLaptopVoice(VOICE_HOLD_S);
         if (recognizer == null) {
             recognizer = SpeechRecognizer.createSpeechRecognizer(this);
             recognizer.setRecognitionListener(new Listener());
