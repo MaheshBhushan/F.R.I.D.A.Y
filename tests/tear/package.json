@@ -1,0 +1,10 @@
+{
+  "name": "friday-tear",
+  "private": true,
+  "scripts": {
+    "test:tear": "tear test memory.tear.ts --runs 300"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.3.1"
+  }
+}
