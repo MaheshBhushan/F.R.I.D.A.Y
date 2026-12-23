@@ -47,6 +47,9 @@ from friday.audio.priority import FRIDAY_PRIORITY, Owner, parse_owners
 # Read-only re-inspection interval. Insurance against a dead subscription,
 # not a reacquisition attempt.
 RECHECK_SECONDS = 5.0
+# A stream's properties can land after its source-output event, so ownership is
+# read once more this long after each burst.
+SETTLE_SECONDS = 0.25
 
 
 class MicState(Enum):
@@ -180,9 +183,14 @@ class AudioResourceManager:
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 assert proc.stdout is not None
+                loop = asyncio.get_running_loop()
+                # A deadline, not a per-read timeout: ignored events must not
+                # keep pushing the recheck back.
+                due = loop.time() + self._recheck
                 while True:
                     read = asyncio.create_task(proc.stdout.read(65536))
-                    tick = asyncio.create_task(asyncio.sleep(self._recheck))
+                    tick = asyncio.create_task(
+                        asyncio.sleep(max(0.0, due - loop.time())))
                     try:
                         done, _ = await asyncio.wait(
                             {read, tick}, return_when=asyncio.FIRST_COMPLETED)
@@ -191,6 +199,7 @@ class AudioResourceManager:
                             if not t.done():
                                 t.cancel()
                         await asyncio.gather(read, tick, return_exceptions=True)
+                    delay = self._recheck
                     if read in done:
                         chunk = await read
                         if not chunk:
@@ -198,11 +207,15 @@ class AudioResourceManager:
                         # One refresh per burst, not per line. A recording app
                         # emits events faster than `pactl list` answers, so a
                         # per-line refresh fell behind and the unread backlog
-                        # paused the pipe. Client events matter too: a stream's
-                        # properties can land after its source-output event.
-                        if b"source-output" not in chunk and b"client" not in chunk:
+                        # paused the pipe. Never react to client events: the
+                        # `pactl list` in refresh() is itself a client, so each
+                        # refresh would trigger the next one.
+                        if b"source-output" in chunk:
+                            delay = min(SETTLE_SECONDS, self._recheck)
+                        elif tick not in done:
                             continue
                     await self.refresh()
+                    due = loop.time() + delay
             except asyncio.CancelledError:
                 raise
             except Exception:

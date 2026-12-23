@@ -317,6 +317,73 @@ def test_stop_is_fast_when_pactl_subscribe_ignores_sigterm(tmp_path, monkeypatch
     assert asyncio.run(scenario()) < 1.0
 
 
+def _event_pactl(tmp_path, monkeypatch, on_list: str):
+    """A fake `pactl`: `subscribe` follows a file, `list` logs a call."""
+    events, calls = tmp_path / "events", tmp_path / "calls"
+    events.touch()
+    calls.touch()
+    fake = tmp_path / "pactl"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f"[ \"$1\" = subscribe ] && exec tail -n +1 -s 0.01 -f '{events}'\n"
+        f"echo x >> '{calls}'\n"
+        f"{on_list.format(events=events)}\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    return events, lambda: len(calls.read_text().splitlines())
+
+
+def test_own_pactl_client_events_do_not_trigger_another_refresh(
+        tmp_path, monkeypatch):
+    """`pactl list` is itself an audio client. Reacting to client events made
+    every refresh trigger the next: ~65 processes per second, forever."""
+    _, calls = _event_pactl(
+        tmp_path, monkeypatch, "echo \"Event 'new' on client #1\" >> '{events}'")
+
+    async def scenario() -> None:
+        manager = AudioResourceManager(own_pid=1)
+        await manager.start()
+        await asyncio.sleep(1.0)
+        await manager.stop()
+
+    asyncio.run(scenario())
+    assert calls() == 2  # start() and the watcher's first read
+
+
+def test_steady_client_events_do_not_starve_the_recheck(tmp_path, monkeypatch):
+    events, calls = _event_pactl(tmp_path, monkeypatch, ":")
+
+    async def scenario() -> None:
+        manager = AudioResourceManager(own_pid=1, recheck_seconds=0.3)
+        await manager.start()
+        for _ in range(20):
+            with events.open("a") as f:
+                f.write("Event 'new' on client #1\n")
+            await asyncio.sleep(0.05)
+        await manager.stop()
+
+    asyncio.run(scenario())
+    assert calls() >= 4
+
+
+def test_source_output_event_is_read_again_after_it_settles(
+        tmp_path, monkeypatch):
+    events, calls = _event_pactl(tmp_path, monkeypatch, ":")
+
+    async def scenario() -> None:
+        manager = AudioResourceManager(own_pid=1)
+        await manager.start()
+        await asyncio.sleep(0.2)
+        with events.open("a") as f:
+            f.write("Event 'new' on source-output #7\n")
+        await asyncio.sleep(1.0)
+        await manager.stop()
+
+    asyncio.run(scenario())
+    assert calls() == 4  # two at start, one on the event, one after settling
+
+
 def test_stop_is_fast_after_an_event_flood_fills_the_pipe(tmp_path, monkeypatch):
     """A burst of recording-app events outran refresh(), the unread backlog
     paused the pipe, and wait() then never saw stdout close: every stop took
