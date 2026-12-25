@@ -99,7 +99,7 @@ uv run friday install --now
 ```mermaid
 flowchart TD
     Mic[Microphone] --> Wake[openWakeWord]
-    Wake --> STT[Deepgram Flux STT + local VAD]
+    Wake --> STT[Deepgram Nova-3 STT + local VAD]
     STT --> Router{Three-tier router}
     Router -->|Reflex| Local[Immediate local action]
     Router -->|State query| State[Local machine snapshot]
@@ -451,7 +451,7 @@ android/         phone client for the gateway (build.sh, no Gradle)
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `DEEPGRAM_API_KEY` | Flux STT and Aura TTS | required |
+| `DEEPGRAM_API_KEY` | Nova-3 STT and Aura TTS | required |
 | `FRIDAY_LLM_BACKEND` | Reasoning backend: `gemini`, `anthropic` or `transformers` | `gemini` |
 | `GEMINI_API_KEY` | Gemini reasoning; several comma-separated keys fail over on rate limits | required for `gemini` |
 | `FRIDAY_GEMINI_MODEL` | Gemini model | `gemini-3.5-flash-lite` |
@@ -467,7 +467,7 @@ android/         phone client for the gateway (build.sh, no Gradle)
 | `FRIDAY_INDICATOR` | Terminal speaking-state indicator | `1` |
 | `FRIDAY_LOG` | Runtime log level | `info` |
 | `FRIDAY_AUTO_APPROVE` | Run recognized machine-changing and destructive tools without prompting (`1`/`0`). With `0`, the foreground daemon asks on the terminal and the systemd service denies them, since it has no terminal | `1` |
-| `FRIDAY_STT_MODEL` | Deepgram Flux model; use `flux-general-multi` to also speak Spanish, French, German, Hindi, Russian, Portuguese, Japanese, Italian or Dutch | `flux-general-en` |
+| `FRIDAY_STT_MODEL` | Deepgram model: `nova-3` (English), `flux-general-en`, or `flux-general-multi` to also speak Spanish, French, German, Hindi, Russian, Portuguese, Japanese, Italian or Dutch | `nova-3` |
 | `FRIDAY_STT_KEYTERMS` | Comma-separated vocabulary to bias recognition toward (project names, tool names) | unset |
 | `FRIDAY_TTS_BACKEND` | Speech synthesis: `deepgram` (Aura) or `kokoro` (local and free; needs `espeak-ng` and `uv run python -m friday.voice.kokoro download`) | `deepgram` |
 | `FRIDAY_TTS_VOICE` | Deepgram Aura voice model; the bundled acknowledgement clips use Pandora | `aura-2-pandora-en` |

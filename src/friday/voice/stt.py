@@ -1,10 +1,12 @@
 """Deepgram streaming STT with adaptive conversational endpointing.
 
 Consumes AudioCaptureService subscriptions (with the legacy `WakeDetection`
-handoff retained for file/tests) and streams them to Deepgram's Flux v2 socket,
-while a local webrtcvad-based detector supplies speech activity. Flux EndOfTurn
-is authoritative; bounded adaptive deadlines are the fallback when Flux does
-not decide. A local pause never closes the audio stream by itself.
+handoff retained for file/tests) and streams them to Deepgram, while a local
+webrtcvad-based detector supplies speech activity. Nova-3 (v1 socket, default)
+has no semantic end of turn: bounded adaptive deadlines after a local pause
+close the turn, and its UtteranceEnd is the fallback when noise hides the pause
+from the local VAD. A Flux model (v2 socket) also ends turns with EndOfTurn.
+A local pause never closes the audio stream by itself.
 """
 
 from __future__ import annotations
@@ -32,6 +34,8 @@ from friday.voice.wake import CHUNK_SAMPLES, PREROLL_SECONDS, SAMPLE_RATE, WakeD
 DEFAULT_EOT_TIMEOUT_MS = 60_000
 DEFAULT_EOT_THRESHOLD = 0.9
 WARM_SOCKET_TTL_SECONDS = 120.0
+# Deepgram drops a v1 socket after ~12 s without a frame.
+KEEP_ALIVE_SECONDS = 4.0
 
 VAD_FRAME_MS = 10
 VAD_FRAME_BYTES = int(SAMPLE_RATE * VAD_FRAME_MS / 1000) * 2  # 320 bytes = 160 samples
@@ -216,6 +220,8 @@ class EndpointController:
             self.state = EndpointState.WAITING_FOR_EOT
         if event.turn_event == "EndOfTurn" or event.speech_final:
             return self.finalize("flux_eot", now)
+        if event.utterance_end:
+            return self.finalize("utterance_end", now)
         return None
 
     def on_timeout(self, now: float | None = None) -> str | None:
@@ -321,20 +327,21 @@ class Transport(Protocol):
     def __aiter__(self) -> AsyncIterator[TranscriptEvent]: ...
 
 
-# Flux English: 6% WER against 9% for flux-general-multi at the same ~475 ms
-# TTFT and ~90 ms to final segment (Coval 30-day benchmark, 2026-12-03).
-DEFAULT_STT_MODEL = "flux-general-en"
+# Nova-3 English: 11.1% WER against 12.9% for flux-general-en on six minutes of
+# Indian-accented technical speech (2026-12-23).
+DEFAULT_STT_MODEL = "nova-3"
 
 
 def env_stt_options() -> dict:
-    """Deepgram Flux options from the environment.
+    """Deepgram STT options from the environment.
 
-    FRIDAY_STT_MODEL     -- `flux-general-multi` to speak to her in Spanish,
+    FRIDAY_STT_MODEL     -- `nova-3` (English), `flux-general-en`, or
+                            `flux-general-multi` to speak to her in Spanish,
                             French, German, Hindi, Russian, Portuguese,
                             Japanese, Italian or Dutch as well as English.
     FRIDAY_STT_KEYTERMS  -- comma-separated vocabulary to bias recognition
                             toward (project names, `tmux`, `pacman`, `Hermes`).
-                            Flux accepts these as `keyterm`.
+                            Nova-3 and Flux accept these as `keyterm`.
     """
     options: dict = {"model": os.environ.get("FRIDAY_STT_MODEL", DEFAULT_STT_MODEL).strip() or DEFAULT_STT_MODEL}
     raw = os.environ.get("FRIDAY_STT_KEYTERMS", "")
@@ -345,7 +352,11 @@ def env_stt_options() -> dict:
 
 
 class DeepgramTransport:
-    """Real transport: wraps Deepgram Flux via the v2 streaming endpoint."""
+    """Real transport: Deepgram Nova via the v1 endpoint, Flux via v2.
+
+    Both yield the whole turn's transcript in every event, so consumers never
+    see that Nova finalizes a turn in several segments.
+    """
 
     def __init__(
         self,
@@ -360,17 +371,34 @@ class DeepgramTransport:
         from deepgram import AsyncDeepgramClient
 
         self._client = AsyncDeepgramClient(api_key=api_key)
+        self._is_flux = model.startswith("flux")
+        if self._is_flux:
+            options: dict = {"eot_timeout_ms": eot_timeout_ms, "eot_threshold": eot_threshold}
+        else:
+            # Deepgram accepts 1000-5000 ms.
+            utterance_end_ms = min(max(EndpointConfig.from_env().patient_ms, 1000), 5000)
+            options = {
+                "language": "en",
+                "punctuate": "true",
+                "smart_format": "true",
+                "interim_results": "true",
+                "endpointing": 300,
+                "utterance_end_ms": utterance_end_ms,
+            }
         self.config: dict = {
             "model": model,
             "encoding": "linear16",
             "sample_rate": sample_rate,
-            "eot_timeout_ms": eot_timeout_ms,
-            "eot_threshold": eot_threshold,
+            **options,
             **(extra_config or {}),
         }
+        self._segments: list[str] = []  # finalized Nova segments of this turn
+        self._turn_text = ""  # those segments plus the current Nova interim
+        self._turn_ended = False
         self._connect_cm = None
         self._connection = None
         self._listen_task: asyncio.Task | None = None
+        self._keep_alive_task: asyncio.Task | None = None
         # None is the end-of-stream sentinel: Deepgram's socket closing (or
         # send_close_stream being acknowledged) has to terminate iteration,
         # otherwise a consumer awaits a queue that will never fill again.
@@ -379,11 +407,27 @@ class DeepgramTransport:
     async def __aenter__(self) -> DeepgramTransport:
         from deepgram.core.events import EventType
 
-        self._connect_cm = self._client.listen.v2.connect(**self.config)
+        listen = self._client.listen
+        self._connect_cm = (listen.v2 if self._is_flux else listen.v1).connect(**self.config)
         self._connection = await self._connect_cm.__aenter__()
         self._connection.on(EventType.MESSAGE, self._on_message)
         self._listen_task = asyncio.create_task(self._run_listener())
+        if not self._is_flux:
+            self._keep_alive_task = asyncio.create_task(self._keep_alive())
         return self
+
+    async def _keep_alive(self) -> None:
+        """Hold a parked socket open until its first audio or its warm TTL."""
+        deadline = time.monotonic() + WARM_SOCKET_TTL_SECONDS
+        with contextlib.suppress(Exception):  # a dead socket shows in `connected`
+            while time.monotonic() < deadline:
+                await asyncio.sleep(KEEP_ALIVE_SECONDS)
+                await self._connection.send_keep_alive()
+
+    def _stop_keep_alive(self) -> None:
+        if self._keep_alive_task is not None:
+            self._keep_alive_task.cancel()
+            self._keep_alive_task = None
 
     async def _run_listener(self) -> None:
         """Pump the socket, then close iteration however it ends."""
@@ -405,8 +449,27 @@ class DeepgramTransport:
                     eot_confidence=getattr(message, "end_of_turn_confidence", None),
                 )
             )
+        elif msg_type == "Results":
+            segment = message.channel.alternatives[0].transcript.strip()
+            if not segment or self._turn_ended:
+                return
+            self._turn_text = " ".join([*self._segments, segment])
+            if message.is_final:
+                self._segments.append(segment)
+            self._queue.put_nowait(
+                TranscriptEvent(text=self._turn_text, is_final=False, turn_event="Update")
+            )
+        elif msg_type == "Metadata" or (msg_type == "UtteranceEnd" and self._turn_text):
+            # Metadata is the last message after CloseStream: the flush is done.
+            # UtteranceEnd can come just before it; only one may end the turn.
+            if not self._turn_ended:
+                self._turn_ended = True
+                self._queue.put_nowait(
+                    TranscriptEvent(text=self._turn_text, is_final=True, utterance_end=True)
+                )
 
     async def send_media(self, chunk: bytes) -> None:
+        self._stop_keep_alive()
         await self._connection.send_media(chunk)
 
     async def send_close_stream(self) -> None:
@@ -423,6 +486,7 @@ class DeepgramTransport:
             yield event
 
     async def __aexit__(self, *exc_info: Any) -> bool | None:
+        self._stop_keep_alive()
         if self._listen_task is not None:
             self._listen_task.cancel()
             # gather, not suppress(CancelledError): suppress would also swallow
@@ -455,7 +519,7 @@ class DeepgramTransport:
 
 
 class FluxTransportPool:
-    """Keep one exact-config Flux socket warm between sequential voice turns."""
+    """Keep one exact-config Deepgram socket warm between sequential voice turns."""
 
     def __init__(
         self,
@@ -576,8 +640,8 @@ async def run_utterance(
 ) -> AsyncIterator[TranscriptEvent]:
     """Stream one semantic turn, preserving audio through thinking pauses.
 
-    Local VAD changes endpoint state but never closes the stream. Flux EndOfTurn
-    is authoritative; adaptive local deadlines are bounded fallbacks.
+    Local VAD changes endpoint state but never closes the stream. Adaptive local
+    deadlines close the turn unless the transport ends it first.
 
     `transport`, when given, must already be entered (`async with`); this
     function does not own its lifecycle. Passing an un-entered transport raises

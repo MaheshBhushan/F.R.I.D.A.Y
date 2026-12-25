@@ -25,6 +25,7 @@ from friday.voice.stt import (
     EndpointStats,
     FluxTransportPool,
     LocalVAD,
+    SpeechSignal,
     TranscriptEvent,
     run_utterance,
 )
@@ -211,6 +212,60 @@ def test_flux_turn_info_maps_end_of_turn_to_final():
     assert event == TranscriptEvent(
         text="hello", is_final=True, speech_final=True, turn_event="EndOfTurn"
     )
+
+
+def _nova_result(text: str, is_final: bool = False):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        type="Results",
+        is_final=is_final,
+        speech_final=is_final,
+        channel=SimpleNamespace(alternatives=[SimpleNamespace(transcript=text)]),
+    )
+
+
+def test_nova_segments_accumulate_into_one_final():
+    """Nova finalizes a segment at each short pause; that must neither end the
+    turn nor drop the words before or after the pause."""
+    from types import SimpleNamespace
+
+    transport = DeepgramTransport("key", model="nova-3")
+    utterance_end = SimpleNamespace(type="UtteranceEnd")
+    for message in (
+        utterance_end,  # noise before any words must not end the turn
+        _nova_result("Friday, open", is_final=True),
+        _nova_result(""),
+        _nova_result("the project"),
+        _nova_result("the project and"),  # noise can keep the last segment interim
+        utterance_end,
+        SimpleNamespace(type="Metadata"),  # the flush must not repeat the turn
+    ):
+        transport._on_message(message)
+    seen = [transport._queue.get_nowait() for _ in range(transport._queue.qsize())]
+    assert [(e.text, e.is_final, e.speech_final) for e in seen] == [
+        ("Friday, open", False, False),
+        ("Friday, open the project", False, False),
+        ("Friday, open the project and", False, False),
+        ("Friday, open the project and", True, False),
+    ]
+
+
+def test_utterance_end_closes_a_turn_whose_pause_the_vad_never_heard():
+    class DeafVAD:
+        def feed(self, _chunk):
+            return SpeechSignal.NONE
+
+    async def scenario():
+        detection = _make_detection(_silence_chunks(4))
+        detection.live = asyncio.Queue()  # the microphone stays open
+        transport = FakeTransport(
+            [(0.0, TranscriptEvent("what time is it", is_final=True, utterance_end=True))]
+        )
+        return [e async for e in run_utterance(detection, transport, vad=DeafVAD())]
+
+    seen = asyncio.run(asyncio.wait_for(scenario(), timeout=2))
+    assert [e.text for e in seen] == ["what time is it"]
 
 
 def test_close_stream_flushes_before_waiting_for_end_of_turn():
