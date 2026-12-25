@@ -1,0 +1,25 @@
+[package]
+name = "friday-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop control panel for the FRIDAY voice assistant, built on GPUI"
+publish = false
+
+[[bin]]
+name = "friday-desktop"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "0.8.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Plain ws:// to the local gateway only; no TLS stack.
+tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+dirs = "6"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+strip = true

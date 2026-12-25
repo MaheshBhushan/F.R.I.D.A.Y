@@ -43,3 +43,6 @@ HANDOUT.md
 .env
 .env.*
 !.env.example
+
+# Rust desktop app build output.
+desktop/target/
