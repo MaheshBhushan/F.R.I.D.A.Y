@@ -146,8 +146,12 @@ def test_hard_stop_does_not_substring_match(text):
 
 
 def test_hard_stop_requires_stable_streaming_evidence():
+    # Recorded from Flux: "stop" stands alone for three updates mid-sentence.
     matcher = HardStopMatcher()
-    assert not matcher.feed(TranscriptEvent("Friday stop", False, turn_event="Update"))
-    assert matcher.feed(TranscriptEvent("Friday stop", False, turn_event="Update"))
+    for text in ("Friday, stop",) * 3 + ("Friday, stop play", "Friday, stop playing music."):
+        assert not matcher.feed(TranscriptEvent(text, False, turn_event="Update"))
+    matcher = HardStopMatcher()
+    fed = [matcher.feed(TranscriptEvent("Friday stop", False, turn_event="Update")) for _ in range(4)]
+    assert fed == [False, False, False, True]
     matcher = HardStopMatcher()
     assert matcher.feed(TranscriptEvent("Friday stop", False, turn_event="EagerEndOfTurn"))

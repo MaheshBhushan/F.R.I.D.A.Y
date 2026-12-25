@@ -513,7 +513,14 @@ def test_friday_stop_during_tts_cancels_friday_but_not_external_work(tmp_path):
     asyncio.run(run())
 
 
-def test_hard_stop_during_possible_end_bypasses_patient_deadline():
+@pytest.mark.parametrize(
+    ("updates", "limit"),
+    (
+        (stt.HARD_STOP_UPDATES, 0.2),
+        (1, 0.6),  # silence ends the turn before the updates are enough
+    ),
+)
+def test_hard_stop_during_possible_end_bypasses_patient_deadline(updates, limit):
     async def run():
         queue: asyncio.Queue = asyncio.Queue()
         queue.put_nowait(b"\x01\x00" * (FRAME_BYTES // 2))
@@ -528,10 +535,7 @@ def test_hard_stop_during_possible_end_bypasses_patient_deadline():
             live=queue,
         )
         transport = ScriptedSTT(
-            (
-                TranscriptEvent("Friday stop", False, turn_event="Update"),
-                TranscriptEvent("Friday stop", False, turn_event="Update"),
-            ),
+            [TranscriptEvent("Friday stop", False, turn_event="Update") for _ in range(updates)],
             expected_audio=1,
         )
         started = time.monotonic()
@@ -545,7 +549,7 @@ def test_hard_stop_during_possible_end_bypasses_patient_deadline():
             )
         ]
         assert seen[-1].hard_stop
-        assert time.monotonic() - started < 0.2
+        assert time.monotonic() - started < limit
 
     asyncio.run(run())
 

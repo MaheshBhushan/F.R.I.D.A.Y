@@ -295,8 +295,14 @@ def is_hard_stop_command(text: str) -> bool:
     return words in (["friday", "stop"], ["hey", "friday", "stop"])
 
 
+# Flux sends an update every ~240 ms of audio. "Friday, stop playing music" read
+# as an exact "Friday, stop" for up to three of them (25 live clips, 2026-12-25).
+HARD_STOP_UPDATES = 4
+
+
 class HardStopMatcher:
-    """Require a Flux turn signal or two identical exact streaming updates."""
+    """Require an end-of-turn signal or enough consecutive exact updates to know
+    that "stop" is not the start of a longer request ("stop the music")."""
 
     def __init__(self) -> None:
         self._exact_updates = 0
@@ -305,11 +311,15 @@ class HardStopMatcher:
         if not is_hard_stop_command(event.text):
             self._exact_updates = 0
             return False
-        if event.turn_event in {"EagerEndOfTurn", "EndOfTurn"} or event.speech_final:
+        if (
+            event.turn_event in {"EagerEndOfTurn", "EndOfTurn"}
+            or event.speech_final
+            or event.utterance_end
+        ):
             return True
         if event.turn_event in {None, "Update"}:
             self._exact_updates += 1
-        return self._exact_updates >= 2
+        return self._exact_updates >= HARD_STOP_UPDATES
 
 
 class Transport(Protocol):
@@ -661,6 +671,7 @@ async def run_utterance(
     state_changed = asyncio.Event()
     pending_audio = False
     flushed = False
+    hard_stopped = False
     sentinel = object()
 
     async def audio_source() -> AsyncIterator[bytes]:
@@ -716,12 +727,13 @@ async def run_utterance(
             audio_done.set()
 
     async def recv() -> None:
+        nonlocal hard_stopped
         if transport is None:
             return
         try:
             async for event in transport:
                 if hard_stop_matcher.feed(event):
-                    event.hard_stop = True
+                    event.hard_stop = hard_stopped = True
                 await out_queue.put(event)
                 if event.hard_stop:
                     endpoint.finalize("hard_stop", clock())
@@ -778,6 +790,9 @@ async def run_utterance(
                     await asyncio.wait_for(got_final.wait(), timeout=FLUSH_WAIT_MS / 1000)
         if span is not None:
             span.mark("stt_final")
+        if not hard_stopped and is_hard_stop_command(endpoint.transcript):
+            # Silence ended the turn before the matcher had its evidence.
+            await out_queue.put(TranscriptEvent(endpoint.transcript, False, hard_stop=True))
         await out_queue.put(sentinel)
 
     pump_task = asyncio.create_task(pump())
