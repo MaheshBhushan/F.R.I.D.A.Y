@@ -23,15 +23,10 @@ def test_stt_model_and_keyterms(monkeypatch):
 def test_pool_forwards_options_to_transport(monkeypatch):
     monkeypatch.setenv("FRIDAY_STT_MODEL", "flux-general-en")
     monkeypatch.setenv("FRIDAY_STT_KEYTERMS", "tmux")
-    seen = {}
-
-    class Fake:
-        def __init__(self, api_key, **config):
-            seen.update(config)
-
-    pool = stt.FluxTransportPool("k", transport_factory=Fake, **stt.env_stt_options())
-    pool._transport_factory("k", **pool._config)
-    assert seen["model"] == "flux-general-en" and seen["keyterm"] == ["tmux"]
+    pool = stt.FluxTransportPool("k", **stt.env_stt_options())
+    transport = pool._transport_factory("k", **pool._config)
+    assert transport.config["model"] == "flux-general-en"
+    assert transport.config["keyterm"] == ["tmux"]
 
 
 def test_tts_voice(monkeypatch):

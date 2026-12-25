@@ -2,10 +2,10 @@
 
 Consumes AudioCaptureService subscriptions (with the legacy `WakeDetection`
 handoff retained for file/tests) and streams them to Deepgram, while a local
-webrtcvad-based detector supplies speech activity. Nova-3 (v1 socket, default)
-has no semantic end of turn: bounded adaptive deadlines after a local pause
-close the turn, and its UtteranceEnd is the fallback when noise hides the pause
-from the local VAD. A Flux model (v2 socket) also ends turns with EndOfTurn.
+webrtcvad-based detector supplies speech activity. Flux (v2 socket, default)
+ends turns with EndOfTurn; bounded adaptive deadlines after a local pause are
+the fallback. Nova-3 (v1 socket) has no semantic end of turn: the deadlines
+close the turn, or UtteranceEnd when noise hides the pause from the local VAD.
 A local pause never closes the audio stream by itself.
 """
 
@@ -327,15 +327,16 @@ class Transport(Protocol):
     def __aiter__(self) -> AsyncIterator[TranscriptEvent]: ...
 
 
-# Nova-3 English: 11.1% WER against 12.9% for flux-general-en on six minutes of
-# Indian-accented technical speech (2026-12-23).
-DEFAULT_STT_MODEL = "nova-3"
+# Flux English hears the end of a request 0.1-0.7 s sooner than nova-3 (live,
+# 2026-12-25). Nova-3 is slightly more accurate: 11.1% WER against 12.9% on six
+# minutes of Indian-accented technical speech (2026-12-23).
+DEFAULT_STT_MODEL = "flux-general-en"
 
 
 def env_stt_options() -> dict:
     """Deepgram STT options from the environment.
 
-    FRIDAY_STT_MODEL     -- `nova-3` (English), `flux-general-en`, or
+    FRIDAY_STT_MODEL     -- `flux-general-en`, `nova-3` (English), or
                             `flux-general-multi` to speak to her in Spanish,
                             French, German, Hindi, Russian, Portuguese,
                             Japanese, Italian or Dutch as well as English.
@@ -366,6 +367,7 @@ class DeepgramTransport:
         sample_rate: int = SAMPLE_RATE,
         eot_timeout_ms: int = DEFAULT_EOT_TIMEOUT_MS,
         eot_threshold: float = DEFAULT_EOT_THRESHOLD,
+        keyterm: list[str] | None = None,
         extra_config: dict | None = None,
     ) -> None:
         from deepgram import AsyncDeepgramClient
@@ -390,6 +392,7 @@ class DeepgramTransport:
             "encoding": "linear16",
             "sample_rate": sample_rate,
             **options,
+            **({"keyterm": keyterm} if keyterm else {}),
             **(extra_config or {}),
         }
         self._segments: list[str] = []  # finalized Nova segments of this turn
