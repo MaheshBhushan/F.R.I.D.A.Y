@@ -239,6 +239,46 @@ def test_suspended_yields_no_frames():
     asyncio.run(_run())
 
 
+def test_a_takeover_that_ends_before_the_next_read_does_not_end_the_stream():
+    """`taken` set and cleared while the consumer still holds a frame.
+
+    The session's waiter finished on the set. Unless it is re-armed, every
+    later wait returns at once and the pending frame read is thrown away.
+    """
+    log: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def opener() -> AsyncIterator[AsyncIterator[bytes]]:
+        log.append("open")
+
+        async def frames() -> AsyncIterator[bytes]:
+            for _ in range(6):
+                await asyncio.sleep(0.001)  # a device delivers on its own clock
+                yield b"\x00" * 2560
+        try:
+            yield frames()
+        finally:
+            log.append("close")
+
+    m = _manager(lambda: "", opener)
+
+    async def _run():
+        stop = asyncio.Event()
+        got = 0
+        async for _ in m.capture(stop):
+            got += 1
+            if got == 1:
+                m.taken.set()
+                await asyncio.sleep(0.01)
+                m.taken.clear()
+            if got == 6:
+                stop.set()
+        return got
+
+    assert asyncio.run(asyncio.wait_for(_run(), timeout=2)) == 6
+    assert log == ["open", "close"]
+
+
 def test_resume_reopens_the_stream():
     state = {"text": ECHO_CANCEL + ZOOM}
     opener, log = _capture()
