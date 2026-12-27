@@ -2,6 +2,8 @@
 "alexa" and "hey_jarvis" -- neither of which is "friday"."""
 
 
+import numpy as np
+
 from friday.voice import wake
 
 
@@ -209,3 +211,36 @@ def test_an_explicit_threshold_beats_the_env(monkeypatch):
     monkeypatch.setenv("FRIDAY_WAKE_THRESHOLD", "friday=0.2")
     detector = wake.WakeWordDetector(threshold=0.7)
     assert detector.threshold_for("friday") == 0.7
+
+
+def test_deferred_inference_scores_like_stock_openwakeword(monkeypatch):
+    """Skipping gated frames must not change one score, before or after speech."""
+    rng = np.random.default_rng(0)
+    noise = rng.normal(0, 60, 40 * wake.CHUNK_SAMPLES).astype(np.int16).tobytes()
+    speech = b"".join(wake._iter_wav_chunks(wake.TEST_WAV))
+    audio = np.frombuffer(noise + speech + noise + speech + noise, dtype=np.int16)
+
+    def run() -> tuple[list[float], int]:
+        np.random.seed(0)  # openwakeword primes its feature buffer with random audio
+        model = wake.WakeWordDetector(model_names=("alexa",), vad_threshold=0.5, speex=False)._model
+        embedded = 0
+        session = model.preprocessor.embedding_model
+        real = session.run
+
+        def counted(*args):
+            nonlocal embedded
+            embedded += 1
+            return real(*args)
+
+        monkeypatch.setattr(session, "run", counted)
+        frames = audio.reshape(-1, wake.CHUNK_SAMPLES)
+        return [float(model.predict(f)["alexa"]) for f in frames], embedded
+
+    deferred, few = run()
+    monkeypatch.setattr(wake, "_defer_gated_inference", lambda *_: None)
+    stock, every = run()
+
+    assert deferred == stock
+    assert max(stock) > 0.5
+    assert every == len(stock)
+    assert few < every * 0.6

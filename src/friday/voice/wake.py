@@ -206,6 +206,57 @@ RAW_BUFFER_SECONDS = 1.0
 TEST_WAV = Path(__file__).resolve().parent.parent / "test_data" / "alexa_test.wav"
 
 
+def _defer_gated_inference(model: Model, vad_threshold: float) -> None:
+    """Skip wake inference on frames whose score the VAD gate discards.
+
+    openWakeWord zeroes a frame's scores unless Silero heard speech four to six
+    frames earlier, but it runs the embedding and wake models first. That
+    verdict is known before the frame, so on a gated frame the wake models do
+    not run and the embedding is only queued. When the gate opens, the queued
+    windows the wake models can still see are computed, one by one as the stock
+    code does, so every returned score is bit-identical.
+
+    Only `prediction_buffer` differs (0.0 for gated frames). openWakeWord reads
+    it for `patience`, `debounce_time` and blocks under 80 ms, none of which
+    the detector uses; `wake_tune` needs the raw scores and builds its own Model.
+    """
+    pre = model.preprocessor
+    embed, get_features, predict = pre.embedding_model_predict, pre.get_features, model.predict
+    vad_scores = model.vad.prediction_buffer
+    queued: deque[np.ndarray] = deque(maxlen=max(model.model_inputs.values()))
+    gated = False
+
+    def lazy_embed(window: np.ndarray) -> np.ndarray:
+        if len(window) != 1:  # construction and reset() embed a whole clip
+            queued.clear()
+            return embed(window)
+        queued.append(window)
+        return np.zeros(pre.feature_buffer.shape[1], dtype=np.float32)
+
+    def lazy_features(*args, **kwargs) -> np.ndarray | None:
+        if gated:
+            return None
+        for row, window in enumerate(queued, start=-len(queued)):
+            pre.feature_buffer[row] = embed(window)
+        queued.clear()
+        return get_features(*args, **kwargs)
+
+    def unless_gated(run):
+        return lambda features: [[[0.0]]] if gated else run(features)
+
+    def gated_predict(x: np.ndarray, *args, **kwargs):
+        nonlocal gated
+        # The three scores predict() reads as [-7:-4] once it has added its own.
+        gated = max(list(vad_scores)[-6:-3], default=0.0) < vad_threshold
+        return predict(x, *args, **kwargs)
+
+    pre.embedding_model_predict = lazy_embed
+    pre.get_features = lazy_features
+    for name, run in model.model_prediction_function.items():
+        model.model_prediction_function[name] = unless_gated(run)
+    model.predict = gated_predict
+
+
 @dataclass
 class WakeDetection:
     """Handoff produced the moment a wake word fires.
@@ -264,6 +315,9 @@ class WakeWordDetector:
         self._model = Model(wakeword_models=list(resolve_models(model_names)),
                             inference_framework=inference_framework, **options)
         self._shrink_raw_buffer()
+        # openwakeword's few multi-class models return a dict of labels; leave those alone.
+        if self.vad_threshold > 0 and set(self._model.model_outputs.values()) == {1}:
+            _defer_gated_inference(self._model, self.vad_threshold)
         events.emit("wake-init", models=",".join(self.model_names),
                     threshold=",".join(f"{n}={self.threshold_for(n)}" for n in model_names),
                     warmup=warmup_chunks, vad=self.vad_threshold, hits=self.min_hits,
