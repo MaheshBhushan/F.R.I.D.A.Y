@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 
 import pytest
 
@@ -67,7 +68,8 @@ def test_no_arguments_and_denied_commands_are_refused_but_help_is_not(fake_cli):
 
 
 def test_a_hanging_cli_is_killed_at_its_timeout(fake_cli):
-    assert "timed out after 2s" in asyncio.run(clis.run(fake_cli, ["sleep"]))
+    quick = dataclasses.replace(fake_cli, timeout=0.5)
+    assert "timed out after 0.5s" in asyncio.run(clis.run(quick, ["sleep"]))
 
 
 def test_only_sending_commands_escalate_after_private_content(fake_cli, monkeypatch):
