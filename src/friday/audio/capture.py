@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import math
-import struct
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+
+import numpy as np
 
 from friday.audio.manager import AudioResourceManager
 
@@ -199,8 +200,8 @@ class AudioCaptureService:
             self._last_sequence = frame.sequence
             self._frames_captured += 1
             self._bytes_captured += len(pcm)
-            samples = struct.iter_unpack("<h", pcm)
-            self._sample_square_sum += sum(sample * sample for sample, in samples)
+            samples = np.frombuffer(pcm, dtype="<i2").astype(np.int64)
+            self._sample_square_sum += int(samples @ samples)
             self._sample_count += len(pcm) // 2
             self._ring.append(frame)
             for subscription in tuple(self._subscribers):

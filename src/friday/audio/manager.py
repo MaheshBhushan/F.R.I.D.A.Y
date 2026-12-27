@@ -304,39 +304,46 @@ class AudioResourceManager:
                     with contextlib.suppress(Exception):
                         self._on_open()
                 self._enter(MicState.FRIDAY_LISTENING)
-                while True:
-                    nxt = asyncio.create_task(_anext(frames))
-                    lost = asyncio.create_task(self.taken.wait())
-                    halt = asyncio.create_task(stop.wait())
-                    waiters = {nxt, lost, halt}
-                    try:
-                        done, _ = await asyncio.wait(
-                            waiters, return_when=asyncio.FIRST_COMPLETED)
-                    finally:
-                        for t in waiters:
-                            if not t.done():
-                                t.cancel()
-                        await asyncio.gather(*waiters, return_exceptions=True)
-                    if self.taken.is_set():
-                        # Immediate: the higher-priority app does not wait for
-                        # FRIDAY to finish, and the incomplete turn dies here
-                        # rather than being resumed twenty minutes later.
-                        preempted = True
-                        self._enter(MicState.PREEMPTING)
-                        if self._on_preempt is not None:
-                            try:
-                                result = self._on_preempt(self.blockers)
-                                if inspect.isawaitable(result):
-                                    await result
-                            except Exception:
-                                pass
-                        return
-                    if stop.is_set():
-                        return
-                    chunk = await nxt
-                    if chunk is None:
-                        return
-                    yield chunk
+                # `lost` and `halt` live for the whole session; only the frame
+                # read is a new task per chunk. Creating, cancelling and
+                # gathering all three per 80ms frame was most of this loop's
+                # cost while nobody was speaking.
+                lost = asyncio.create_task(self.taken.wait())
+                halt = asyncio.create_task(stop.wait())
+                try:
+                    while True:
+                        nxt = asyncio.create_task(_anext(frames))
+                        try:
+                            await asyncio.wait(
+                                {nxt, lost, halt}, return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            if not nxt.done():
+                                nxt.cancel()
+                            await asyncio.gather(nxt, return_exceptions=True)
+                        if self.taken.is_set():
+                            # Immediate: the higher-priority app does not wait for
+                            # FRIDAY to finish, and the incomplete turn dies here
+                            # rather than being resumed twenty minutes later.
+                            preempted = True
+                            self._enter(MicState.PREEMPTING)
+                            if self._on_preempt is not None:
+                                try:
+                                    result = self._on_preempt(self.blockers)
+                                    if inspect.isawaitable(result):
+                                        await result
+                                except Exception:
+                                    pass
+                            return
+                        if stop.is_set():
+                            return
+                        chunk = await nxt
+                        if chunk is None:
+                            return
+                        yield chunk
+                finally:
+                    lost.cancel()
+                    halt.cancel()
+                    await asyncio.gather(lost, halt, return_exceptions=True)
         finally:
             # The stream is closed by now, so nothing can be recorded. Drop
             # whatever was buffered: no audio is retained across a suspension.
