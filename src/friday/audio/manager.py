@@ -310,16 +310,13 @@ class AudioResourceManager:
                 # cost while nobody was speaking.
                 lost = asyncio.create_task(self.taken.wait())
                 halt = asyncio.create_task(stop.wait())
+                nxt: asyncio.Task | None = None
                 try:
                     while True:
-                        nxt = asyncio.create_task(_anext(frames))
-                        try:
-                            await asyncio.wait(
-                                {nxt, lost, halt}, return_when=asyncio.FIRST_COMPLETED)
-                        finally:
-                            if not nxt.done():
-                                nxt.cancel()
-                            await asyncio.gather(nxt, return_exceptions=True)
+                        if nxt is None:
+                            nxt = asyncio.create_task(_anext(frames))
+                        await asyncio.wait(
+                            {nxt, lost, halt}, return_when=asyncio.FIRST_COMPLETED)
                         if self.taken.is_set():
                             # Immediate: the higher-priority app does not wait for
                             # FRIDAY to finish, and the incomplete turn dies here
@@ -336,14 +333,26 @@ class AudioResourceManager:
                             return
                         if stop.is_set():
                             return
-                        chunk = await nxt
+                        # A finished waiter whose event is clear again was set
+                        # and cleared while a frame was being consumed. Re-arm
+                        # it, or every later wait returns at once; keep the
+                        # pending read, which still owns the next frame.
+                        if lost.done():
+                            lost = asyncio.create_task(self.taken.wait())
+                        if halt.done():
+                            halt = asyncio.create_task(stop.wait())
+                        if not nxt.done():
+                            continue
+                        chunk = nxt.result()
+                        nxt = None
                         if chunk is None:
                             return
                         yield chunk
                 finally:
-                    lost.cancel()
-                    halt.cancel()
-                    await asyncio.gather(lost, halt, return_exceptions=True)
+                    waiters = [t for t in (nxt, lost, halt) if t is not None]
+                    for t in waiters:
+                        t.cancel()
+                    await asyncio.gather(*waiters, return_exceptions=True)
         finally:
             # The stream is closed by now, so nothing can be recorded. Drop
             # whatever was buffered: no audio is retained across a suspension.
