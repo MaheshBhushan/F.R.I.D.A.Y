@@ -35,8 +35,8 @@ def test_watchdog_interrupts_a_block_in_c(tmp_path):
     done = subprocess.run(
         [sys.executable, "-m", "pytest", str(hanging), "-q", "-p", "no:cacheprovider"],
         capture_output=True, text=True, timeout=60,
-        env={"PATH": "/usr/bin:/bin", "FRIDAY_TEST_TIMEOUT": "3",
-             "HOME": str(tmp_path)},
+        env={"PATH": "/usr/bin:/bin", "FRIDAY_TEST_TIMEOUT": "1",
+             "HOME": str(tmp_path), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
     )
     assert done.returncode != 0, "the hanging test must fail"
     assert "treated as a hang" in done.stdout + done.stderr

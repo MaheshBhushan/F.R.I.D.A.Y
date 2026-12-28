@@ -1,4 +1,6 @@
 import asyncio
+import sys
+import types
 
 from friday import backend_comparison as comparison
 from friday.brain import LLMEvent, ToolCall, configured_transport
@@ -44,6 +46,11 @@ def test_backend_selection_defaults_to_gemini_and_validates(monkeypatch):
     assert configured_transport().__class__.__name__ == "GeminiTransport"
     monkeypatch.setenv("FRIDAY_LLM_BACKEND", "anthropic")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    # Importing the real SDK builds ~550 pydantic models (seconds); selection
+    # only needs the constructor, so stand in for it.
+    monkeypatch.setitem(
+        sys.modules, "anthropic", types.SimpleNamespace(AsyncAnthropic=lambda **kw: object())
+    )
     assert configured_transport().__class__.__name__ == "AnthropicTransport"
     monkeypatch.setenv("FRIDAY_LLM_BACKEND", "transformers")
     monkeypatch.setenv("FRIDAY_LOCAL_MODEL", "test/model")

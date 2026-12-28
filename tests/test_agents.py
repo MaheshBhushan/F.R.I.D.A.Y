@@ -13,6 +13,7 @@ import functools
 import shutil
 import subprocess
 import time
+import types
 
 import pytest
 
@@ -95,26 +96,53 @@ def test_classify_status_old_spinner_scrolled_away_is_idle():
 # --- 1. end-to-end: spawn, write task, detect completion via diffing -------
 
 
-def test_spawn_write_task_and_detect_completion():
+def _wait_until(predicate, timeout=10.0):
+    """Poll `predicate` instead of sleeping a fixed guess: returns as soon as it
+    holds, and fails loudly (rather than flaking) if it never does."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("condition not reached within %ss" % timeout)
+
+
+def test_spawn_write_task_and_detect_completion(monkeypatch, tmp_path):
     # The "esc to interrupt" line is a RUNNING_MARKER, so it must scroll well
     # out of the last-6-lines "recent" window (see classify_status) before an
     # idle read would be believable -- hence the filler echoes afterward.
+    #
+    # The script advances only when the test releases a gate file, and the
+    # activity window is crossed by moving the clock poll() reads, so nothing
+    # here waits on wall time.
+    gate1, gate2 = tmp_path / "g1", tmp_path / "g2"
     script = (
-        "echo start; sleep 1; echo esc to interrupt; sleep 1; "
+        f"echo start; while [ ! -e {gate1} ]; do sleep 0.02; done; "
+        "echo esc to interrupt; "
+        f"while [ ! -e {gate2} ]; do sleep 0.02; done; "
         "for i in 1 2 3 4 5 6 7 8; do echo filler-$i; done; echo done"
+    )
+    skew = [0.0]
+    real_time = time
+    monkeypatch.setattr(
+        agents,
+        "time",
+        types.SimpleNamespace(
+            time=real_time.time,
+            monotonic=lambda: real_time.monotonic() + skew[0],
+        ),
     )
     session = agents.spawn(["bash", "-c", script], cwd="/tmp", label="e2e")
     assert session.startswith(agents.SESSION_PREFIX)
 
     # First poll: process just started printing "start".
-    time.sleep(0.3)
+    _wait_until(lambda: "start" in agents.capture(session))
     agents.poll(session)
-    assert "start" in agents.capture(session)
 
     # Mid-run: "esc to interrupt" marker present -> running.
-    time.sleep(1.0)
+    gate1.touch()
+    _wait_until(lambda: "esc to interrupt" in agents.capture(session))
     p1 = agents.poll(session)
-    assert "esc to interrupt" in agents.capture(session)
     assert p1["status"] == "running"
 
     # After exit: shell has printed "done" and the marker has scrolled out of
@@ -122,9 +150,10 @@ def test_spawn_write_task_and_detect_completion():
     # still reads as running (this poll is the one that notices the change,
     # exactly like tmux.rs's own `since_change` bookkeeping), so give it one
     # more poll a full activity window later with no further output -> idle.
-    time.sleep(1.0)
+    gate2.touch()
+    _wait_until(lambda: "done" in agents.capture(session))
     agents.poll(session)
-    time.sleep(agents.ACTIVITY_WINDOW_SECS + 1.0)
+    skew[0] += agents.ACTIVITY_WINDOW_SECS + 1.0
     p2 = agents.poll(session)
     assert "done" in agents.capture(session)
     assert p2["status"] == "idle"
@@ -137,7 +166,7 @@ def test_human_takeover_resync_via_send_keys():
     # Spawn a plain shell -- stands in for a human attaching, typing, and
     # detaching without any cooperation from this module.
     session = agents.spawn(["bash"], cwd="/tmp", label="takeover")
-    time.sleep(0.3)
+    _wait_until(lambda: agents.capture(session).strip())  # shell prompt is up
     before = agents.capture(session)
     assert "hello-from-human" not in before
 
@@ -149,7 +178,7 @@ def test_human_takeover_resync_via_send_keys():
         check=True,
     )
     subprocess.run(["tmux", "-L", agents.SOCKET, "send-keys", "-t", session, "Enter"], check=True)
-    time.sleep(0.5)
+    _wait_until(lambda: "hello-from-human" in agents.capture(session).replace("echo hello-from-human", ""))
 
     after = agents.poll(session)
     assert "hello-from-human" in agents.capture(session)

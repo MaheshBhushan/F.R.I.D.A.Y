@@ -462,7 +462,7 @@ def test_smoke_wait_polls_until_the_gateway_appears():
         gateway_holder = {}
 
         async def _start_late():
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.2)
             gateway, url = await _serve(FakeLoop())
             gateway_holder["gateway"] = gateway
             gateway_holder["port"] = url.rsplit(":", 1)[1]
@@ -476,7 +476,7 @@ def test_smoke_wait_polls_until_the_gateway_appears():
         probe.close()
 
         async def _serve_on_port():
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.2)
             gw = Gateway(loop_ref=lambda: FakeLoop(), token=TOKEN,
                          host="127.0.0.1", port=port)
             await gw.start()
