@@ -56,8 +56,6 @@ def enabled(stream=None) -> bool:
     """Colour only for a real terminal, and never when NO_COLOR is set."""
     if os.environ.get("NO_COLOR"):
         return False
-    if os.environ.get("FRIDAY_COLOR") == "0":
-        return False
     stream = stream or sys.stdout
     try:
         return stream.isatty()
@@ -66,13 +64,7 @@ def enabled(stream=None) -> bool:
 
 
 def colorize(line: str, *, color: bool = True) -> str:
-    """Colour one event line. A line that is not an event is returned as-is.
-
-    Untouched passthrough matters: the journal interleaves systemd's own
-    "Started FRIDAY..." lines and any stray traceback with FRIDAY's events, and
-    mangling or dropping those would hide exactly the output someone tailing
-    the log is hunting for.
-    """
+    """Colour one event line. Non-event lines (systemd's, tracebacks) pass through as-is."""
     match = _LINE.match(line.rstrip("\n"))
     if not match or not color:
         return line.rstrip("\n")
@@ -97,12 +89,7 @@ def colorize(line: str, *, color: bool = True) -> str:
 
 
 def stream_lines(source, out=None, *, color: bool = True) -> None:
-    """Colourise `source` line by line onto `out`, flushing as it goes.
-
-    Line-by-line and flushed because this is what `friday start` leaves running
-    in the terminal: buffering would hold a wake event back until the next one
-    arrived, which for a voice assistant is precisely the moment it matters.
-    """
+    """Colourise `source` line by line onto `out`, flushing each line so a live tail is never delayed."""
     out = out or sys.stdout
     for line in source:
         print(colorize(line, color=color), file=out, flush=True)

@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
 
 from friday.core.paths import ENV_PATH
 
 
-def load_env_file(path: Path | None = None) -> dict[str, str]:
+def load_env_file() -> dict[str, str]:
     """Parse `~/.friday/env` into a dict. Missing file is not an error.
 
     Parsed in Python rather than sourced through a shell. Sourcing would handle
@@ -21,9 +20,8 @@ def load_env_file(path: Path | None = None) -> dict[str, str]:
     surrounding quotes, `#` comments, blank lines. Anything it does not
     understand is skipped rather than guessed at.
     """
-    target = path or ENV_PATH
     try:
-        raw = target.read_text()
+        raw = ENV_PATH.read_text()
     except OSError:
         return {}
 
@@ -50,16 +48,9 @@ def load_env_file(path: Path | None = None) -> dict[str, str]:
 def load_credentials() -> None:
     """Load ~/.friday/env into the environment if it is not already there.
 
-    Done in the daemon's own startup, so every way of launching it behaves
-    identically: `friday start`, `friday start --foreground`,
-    `systemctl --user start friday`, and a bare `python -m friday`.
-
-    This is not belt-and-braces with the unit's `EnvironmentFile=`. That
-    directive does *not* understand `export KEY=value`, which is the format
-    this file uses -- systemd parses the variable name as "export KEY" and
-    silently drops it. Measured: a file containing `export FOO=bar` yields an
-    empty $FOO. So under systemd the credentials never arrived at all, and the
-    only symptom was `voice_loop=false` with no error anywhere.
+    Loaded by the daemon itself so every launch path behaves identically. The
+    unit's `EnvironmentFile=` cannot do this: it does not parse
+    `export KEY=value` and silently drops the variable.
     """
     for key, value in load_env_file().items():
         os.environ.setdefault(key, value)

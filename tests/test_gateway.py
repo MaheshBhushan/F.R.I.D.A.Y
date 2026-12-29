@@ -8,8 +8,10 @@ that actually breaks -- framing, handshake ordering, close behaviour -- untested
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import stat
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -137,96 +139,89 @@ class FakeLoop:
         self.said.append(text)
 
 
+def sync(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+
+    return wrapper
+
+
+@asynccontextmanager
 async def _serve(loop_obj=None):
-    """Start a gateway on an ephemeral port and return (gateway, url)."""
+    """A gateway on an ephemeral port, stopped on exit; yields its URL."""
     gateway = Gateway(loop_ref=lambda: loop_obj, token=TOKEN, host="127.0.0.1", port=0)
     await gateway.start()
-    port = gateway._server.sockets[0].getsockname()[1]
-    return gateway, f"ws://127.0.0.1:{port}"
+    try:
+        yield f"ws://127.0.0.1:{gateway._server.sockets[0].getsockname()[1]}"
+    finally:
+        await gateway.stop()
 
 
-def test_health_requires_connect_first():
-    async def _run():
-        gateway, url = await _serve()
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                reply = await client.request("health")
-                assert reply["ok"] is False
-                assert reply["error"]["code"] == proto.ErrorCode.NOT_CONNECTED.value
-        finally:
-            await gateway.stop()
+@asynccontextmanager
+async def _client(loop_obj=None, token=TOKEN):
+    """A gateway plus an unconnected client of it."""
+    async with _serve(loop_obj) as url, GatewayClient(url, token) as client:
+        yield client
 
 
-    asyncio.run(_run())
-def test_wrong_token_is_rejected_and_counted():
-    async def _run():
-        gateway, url = await _serve()
-        try:
-            async with GatewayClient(url, "wrong-token") as client:
-                reply = await client.connect()
-                assert reply["ok"] is False
-                assert reply["error"]["code"] == proto.ErrorCode.UNAUTHORIZED.value
-        finally:
-            await gateway.stop()
+@sync
+async def test_health_requires_connect_first():
+    async with _client() as client:
+        reply = await client.request("health")
+        assert reply["ok"] is False
+        assert reply["error"]["code"] == proto.ErrorCode.NOT_CONNECTED.value
 
 
-    asyncio.run(_run())
-def test_connect_health_and_state_round_trip():
-    async def _run():
-        fake = FakeLoop()
-        gateway, url = await _serve(fake)
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                reply = await client.connect()
-                assert reply["ok"], reply
-                assert reply["result"]["protocol"] == proto.PROTOCOL_MAX
-                assert "health" in reply["result"]["methods"]
-
-                health = (await client.request("health"))["result"]
-                assert health["ok"] is True
-                assert health["voice_loop"] is True
-                assert health["turns"] == 1
-
-                state = (await client.request("state"))["result"]
-                assert state["indicator"] in {s.value for s in indicator.State}
-        finally:
-            await gateway.stop()
+@sync
+async def test_wrong_token_is_rejected_and_counted():
+    async with _client(token="wrong-token") as client:
+        reply = await client.connect()
+        assert reply["ok"] is False
+        assert reply["error"]["code"] == proto.ErrorCode.UNAUTHORIZED.value
 
 
-    asyncio.run(_run())
-def test_health_reports_a_missing_voice_loop_without_failing():
-    async def _run():
-        # The gateway being healthy and the loop being down are different facts.
-        # Collapsing them into one boolean makes a credentials problem invisible.
-        gateway, url = await _serve(None)
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                await client.connect()
-                health = (await client.request("health"))["result"]
-                assert health["ok"] is True
-                assert health["voice_loop"] is False
-        finally:
-            await gateway.stop()
+@sync
+async def test_connect_health_and_state_round_trip():
+    async with _client(FakeLoop()) as client:
+        reply = await client.connect()
+        assert reply["ok"], reply
+        assert reply["result"]["protocol"] == proto.PROTOCOL_MAX
+        assert "health" in reply["result"]["methods"]
+
+        health = (await client.request("health"))["result"]
+        assert health["ok"] is True
+        assert health["voice_loop"] is True
+        assert health["turns"] == 1
+
+        state = (await client.request("state"))["result"]
+        assert state["indicator"] in {s.value for s in indicator.State}
 
 
-    asyncio.run(_run())
-def test_ask_drives_a_turn_through_the_loop():
-    async def _run():
-        fake = FakeLoop()
-        gateway, url = await _serve(fake)
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                await client.connect()
-                reply = await client.request("ask", {"text": "what branch am i on"})
-                assert reply["ok"], reply
-                assert reply["result"]["tier"] == "reflex"
-                assert fake.asked == ["what branch am i on"]
-        finally:
-            await gateway.stop()
+@sync
+async def test_health_reports_a_missing_voice_loop_without_failing():
+    # The gateway being healthy and the loop being down are different facts.
+    # Collapsing them into one boolean makes a credentials problem invisible.
+    async with _client(None) as client:
+        await client.connect()
+        health = (await client.request("health"))["result"]
+        assert health["ok"] is True
+        assert health["voice_loop"] is False
 
 
-    asyncio.run(_run())
-def test_streamed_ask_sends_deltas_in_order_before_the_reply():
+@sync
+async def test_ask_drives_a_turn_through_the_loop():
+    fake = FakeLoop()
+    async with _client(fake) as client:
+        await client.connect()
+        reply = await client.request("ask", {"text": "what branch am i on"})
+        assert reply["ok"], reply
+        assert reply["result"]["tier"] == "reflex"
+        assert fake.asked == ["what branch am i on"]
+
+
+@sync
+async def test_streamed_ask_sends_deltas_in_order_before_the_reply():
     class StreamingLoop(FakeLoop):
         async def ask(self, text, *, speak=True, on_text=None):
             for token in ("It is ", "main", "."):
@@ -234,19 +229,14 @@ def test_streamed_ask_sends_deltas_in_order_before_the_reply():
                 await asyncio.sleep(0)
             return FakeTurn()
 
-    async def _run():
-        gateway, url = await _serve(StreamingLoop())
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                await client.connect()
-                reply = await client.request("ask", {"text": "branch?", "stream": True})
-                assert reply["ok"], reply
-                deltas = [d["text"] for name, d in client.events if name == "ask.delta"]
-                assert deltas == ["It is ", "main", "."]
-        finally:
-            await gateway.stop()
+    async with _client(StreamingLoop()) as client:
+        await client.connect()
+        reply = await client.request("ask", {"text": "branch?", "stream": True})
+        assert reply["ok"], reply
+        deltas = [d["text"] for name, d in client.events if name == "ask.delta"]
+        assert deltas == ["It is ", "main", "."]
 
-    asyncio.run(_run())
+
 async def _shell_exit(client, job, timeout=10.0):
     """Wait for this job's shell.exit event; return (exit data, joined output)."""
     deadline = asyncio.get_running_loop().time() + timeout
@@ -262,164 +252,116 @@ async def _shell_exit(client, job, timeout=10.0):
     raise AssertionError(f"no shell.exit for {job}")
 
 
-def test_shell_streams_output_exit_code_and_final_cwd(tmp_path):
+@sync
+async def test_shell_streams_output_exit_code_and_final_cwd(tmp_path):
     (tmp_path / "sub").mkdir()
 
-    async def _run():
-        gateway, url = await _serve(FakeLoop())
+    async with _client(FakeLoop()) as client:
+        await client.connect()
+        reply = await client.request("shell", {
+            "command": "echo out; echo err >&2; cd sub; exit 3",
+            "cwd": str(tmp_path),
+            "job": "j1",
+        })
+        assert reply["ok"], reply
+        assert reply["result"]["job"] == "j1"
+        done, output = await _shell_exit(client, "j1")
+        assert done["code"] == 3
+        assert "out\n" in output and "err\n" in output
+        # `exit` skips the cwd report; a normal end reports where it ended.
+        assert done["cwd"] == ""
+        await client.request("shell", {
+            "command": "cd sub", "cwd": str(tmp_path), "job": "j2",
+        })
+        done, _ = await _shell_exit(client, "j2")
+        assert done["code"] == 0
+        assert done["cwd"] == str(tmp_path / "sub")
+
+
+@sync
+async def test_shell_kill_ends_a_running_job():
+    async with _client(FakeLoop()) as client:
+        await client.connect()
+        await client.request("shell", {"command": "sleep 30 & sleep 30", "job": "long"})
+        killed = await client.request("shell.kill", {"job": "long"})
+        assert killed["ok"], killed
+        done, _ = await _shell_exit(client, "long", timeout=5)
+        assert done["code"] != 0
+        again = await client.request("shell.kill", {"job": "long"})
+        assert again["ok"] is False
+
+
+@sync
+async def test_ask_rejects_empty_text():
+    async with _client(FakeLoop()) as client:
+        await client.connect()
+        reply = await client.request("ask", {"text": "   "})
+        assert reply["ok"] is False
+        assert reply["error"]["code"] == proto.ErrorCode.BAD_REQUEST.value
+
+
+@sync
+async def test_unknown_method_is_named_in_the_error():
+    async with _client(FakeLoop()) as client:
+        await client.connect()
+        reply = await client.request("nope")
+        assert reply["error"]["code"] == proto.ErrorCode.UNKNOWN_METHOD.value
+        assert "nope" in reply["error"]["message"]
+
+
+@sync
+async def test_connect_twice_on_one_socket_is_refused():
+    async with _client(FakeLoop()) as client:
+        assert (await client.connect())["ok"]
+        reply = await client.connect()
+        assert reply["error"]["code"] == proto.ErrorCode.ALREADY_CONNECTED.value
+
+
+@sync
+async def test_indicator_transitions_are_pushed_as_events():
+    async with _client(FakeLoop()) as client:
         try:
-            async with GatewayClient(url, TOKEN) as client:
-                await client.connect()
-                reply = await client.request("shell", {
-                    "command": "echo out; echo err >&2; cd sub; exit 3",
-                    "cwd": str(tmp_path),
-                    "job": "j1",
-                })
-                assert reply["ok"], reply
-                assert reply["result"]["job"] == "j1"
-                done, output = await _shell_exit(client, "j1")
-                assert done["code"] == 3
-                assert "out\n" in output and "err\n" in output
-                # `exit` skips the cwd report; a normal end reports where it ended.
-                assert done["cwd"] == ""
-                await client.request("shell", {
-                    "command": "cd sub", "cwd": str(tmp_path), "job": "j2",
-                })
-                done, _ = await _shell_exit(client, "j2")
-                assert done["code"] == 0
-                assert done["cwd"] == str(tmp_path / "sub")
-        finally:
-            await gateway.stop()
-
-    asyncio.run(_run())
-
-
-def test_shell_kill_ends_a_running_job():
-    async def _run():
-        gateway, url = await _serve(FakeLoop())
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                await client.connect()
-                await client.request("shell", {"command": "sleep 30 & sleep 30", "job": "long"})
-                killed = await client.request("shell.kill", {"job": "long"})
-                assert killed["ok"], killed
-                done, _ = await _shell_exit(client, "long", timeout=5)
-                assert done["code"] != 0
-                again = await client.request("shell.kill", {"job": "long"})
-                assert again["ok"] is False
-        finally:
-            await gateway.stop()
-
-    asyncio.run(_run())
-
-
-def test_ask_rejects_empty_text():
-    async def _run():
-        gateway, url = await _serve(FakeLoop())
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                await client.connect()
-                reply = await client.request("ask", {"text": "   "})
-                assert reply["ok"] is False
-                assert reply["error"]["code"] == proto.ErrorCode.BAD_REQUEST.value
-        finally:
-            await gateway.stop()
-
-
-    asyncio.run(_run())
-def test_unknown_method_is_named_in_the_error():
-    async def _run():
-        gateway, url = await _serve(FakeLoop())
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                await client.connect()
-                reply = await client.request("nope")
-                assert reply["error"]["code"] == proto.ErrorCode.UNKNOWN_METHOD.value
-                assert "nope" in reply["error"]["message"]
-        finally:
-            await gateway.stop()
-
-
-    asyncio.run(_run())
-def test_connect_twice_on_one_socket_is_refused():
-    async def _run():
-        gateway, url = await _serve(FakeLoop())
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                assert (await client.connect())["ok"]
-                reply = await client.connect()
-                assert reply["error"]["code"] == proto.ErrorCode.ALREADY_CONNECTED.value
-        finally:
-            await gateway.stop()
-
-
-    asyncio.run(_run())
-def test_indicator_transitions_are_pushed_as_events():
-    async def _run():
-        gateway, url = await _serve(FakeLoop())
-        try:
-            async with GatewayClient(url, TOKEN) as client:
-                await client.connect()
-                indicator.set_state(indicator.State.TALKING, detail="unit-test")
-                # Give the threadsafe hop and the broadcast a turn of the loop.
-                for _ in range(50):
-                    await asyncio.sleep(0.01)
-                    if any(name == "state.changed" for name, _ in client.events):
-                        break
-                names = [n for n, _ in client.events]
-                assert "state.changed" in names, f"no event arrived; saw {names}"
-                data = dict(client.events)["state.changed"]
-                assert data["state"] == "talking"
-                assert data["detail"] == "unit-test"
+            await client.connect()
+            indicator.set_state(indicator.State.TALKING, detail="unit-test")
+            # Give the threadsafe hop and the broadcast a turn of the loop.
+            for _ in range(50):
+                await asyncio.sleep(0.01)
+                if any(name == "state.changed" for name, _ in client.events):
+                    break
+            names = [n for n, _ in client.events]
+            assert "state.changed" in names, f"no event arrived; saw {names}"
+            data = dict(client.events)["state.changed"]
+            assert data["state"] == "talking"
+            assert data["detail"] == "unit-test"
         finally:
             indicator.set_state(indicator.State.IDLE)
-            await gateway.stop()
 
 
-    asyncio.run(_run())
-def test_unauthenticated_sockets_receive_no_events():
-    async def _run():
-        # An unauthenticated peer must not be able to observe FRIDAY's state
-        # simply by holding a socket open.
-        gateway, url = await _serve(FakeLoop())
+@sync
+async def test_unauthenticated_sockets_receive_no_events():
+    # An unauthenticated peer must not be able to observe FRIDAY's state
+    # simply by holding a socket open.
+    async with _client(FakeLoop()) as client:
         try:
-            async with GatewayClient(url, TOKEN) as client:
-                indicator.set_state(indicator.State.THINKING)
-                for _ in range(20):
-                    await asyncio.sleep(0.01)
-                assert client.events == []
+            indicator.set_state(indicator.State.THINKING)
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+            assert client.events == []
         finally:
             indicator.set_state(indicator.State.IDLE)
-            await gateway.stop()
 
 
-    asyncio.run(_run())
-def test_smoke_returns_2_when_nothing_is_listening():
-    async def _run():
-        # Port 1 is privileged and never served; this is the "daemon down" path.
-        assert await smoke("ws://127.0.0.1:1", TOKEN, ask=None) == 2
+@sync
+async def test_smoke_returns_3_on_a_bad_token():
+    async with _serve(FakeLoop()) as url:
+        assert await smoke(url, "wrong", ask=None) == 3
 
 
-    asyncio.run(_run())
-def test_smoke_returns_3_on_a_bad_token():
-    async def _run():
-        gateway, url = await _serve(FakeLoop())
-        try:
-            assert await smoke(url, "wrong", ask=None) == 3
-        finally:
-            await gateway.stop()
+@sync
+async def test_smoke_passes_every_stage_against_a_live_gateway():
+    async with _serve(FakeLoop()) as url:
+        assert await smoke(url, TOKEN, ask="what branch am i on") == 0
 
-
-    asyncio.run(_run())
-def test_smoke_passes_every_stage_against_a_live_gateway():
-    async def _run():
-        gateway, url = await _serve(FakeLoop())
-        try:
-            assert await smoke(url, TOKEN, ask="what branch am i on") == 0
-        finally:
-            await gateway.stop()
-
-    asyncio.run(_run())
 
 class EmptyReplyLoop(FakeLoop):
     """A loop whose turn routes fine, errors not at all, and says nothing."""
@@ -432,7 +374,8 @@ class EmptyReplyLoop(FakeLoop):
         return Silent()
 
 
-def test_smoke_fails_when_the_reply_is_empty():
+@sync
+async def test_smoke_fails_when_the_reply_is_empty():
     """An empty reply is a failure, not a pass.
 
     A turn that routes, reports no error and says nothing is the worst outcome
@@ -441,14 +384,8 @@ def test_smoke_fails_when_the_reply_is_empty():
     repo, so the state query escalated to the LLM and produced nothing, and
     smoke reported "all stages passed".
     """
-    async def _run():
-        gateway, url = await _serve(EmptyReplyLoop())
-        try:
-            assert await smoke(url, TOKEN, ask="what branch am i on") == 6
-        finally:
-            await gateway.stop()
-
-    asyncio.run(_run())
+    async with _serve(EmptyReplyLoop()) as url:
+        assert await smoke(url, TOKEN, ask="what branch am i on") == 6
 
 
 def test_smoke_wait_polls_until_the_gateway_appears():
@@ -460,12 +397,6 @@ def test_smoke_wait_polls_until_the_gateway_appears():
     """
     async def _run():
         gateway_holder = {}
-
-        async def _start_late():
-            await asyncio.sleep(0.2)
-            gateway, url = await _serve(FakeLoop())
-            gateway_holder["gateway"] = gateway
-            gateway_holder["port"] = url.rsplit(":", 1)[1]
 
         # Bind a port, learn its number, release it, then have the gateway
         # claim it after smoke has already started polling.

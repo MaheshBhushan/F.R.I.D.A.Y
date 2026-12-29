@@ -1,6 +1,6 @@
 """Single-process asyncio skeleton for FRIDAY.
 
-Runs independent long-lived loops (voice, agent) under a supervisor so
+Runs independent long-lived loops (voice, gateway) under a supervisor so
 one blocking/erroring loop cannot stall the others, and shuts down
 cleanly on SIGINT/SIGTERM. `--selftest` drives synthetic turns through
 every span stage instead of starting the real loops.
@@ -92,18 +92,13 @@ async def gateway_loop(stop: asyncio.Event) -> None:
         await stop.wait()
 
 
-async def agent_loop(stop: asyncio.Event) -> None:
-    """Placeholder agent loop: waits for shutdown. Real LLM/tool loop lives here."""
-    await stop.wait()
-
-
 # Well under the unit's TimeoutStopSec=15, so a stuck task is abandoned by us
-# rather than resolved by SIGKILL -- which would skip echo-cancel cleanup.
+# rather than resolved by SIGKILL.
 SHUTDOWN_DRAIN_S = 6.0
 
 
 async def supervise(stop: asyncio.Event) -> bool:
-    """Run voice_loop and agent_loop concurrently and independently.
+    """Run voice_loop and gateway_loop concurrently and independently.
 
     Each loop runs as its own task so a blocking failure in one does not
     stall the other. Any loop that raises is logged and the remaining
@@ -111,7 +106,6 @@ async def supervise(stop: asyncio.Event) -> bool:
     """
     loops = {
         "voice_loop": asyncio.create_task(voice_loop(stop), name="voice_loop"),
-        "agent_loop": asyncio.create_task(agent_loop(stop), name="agent_loop"),
         "gateway_loop": asyncio.create_task(gateway_loop(stop), name="gateway_loop"),
     }
 
@@ -129,19 +123,9 @@ async def supervise(stop: asyncio.Event) -> bool:
     for task in loops.values():
         task.cancel()
 
-    # Bounded drain. `await task` after cancel() is not bounded by anything:
-    # cancellation only takes effect at the next suspension point, and these
-    # tasks run cleanup in `finally` blocks that touch the outside world --
-    # closing a PortAudio capture stream, releasing module-echo-cancel through
-    # pactl. Any one of those blocking leaves shutdown waiting forever, which
-    # systemd resolves with SIGKILL after TimeoutStopSec. Reproduced: "State
-    # 'stop-sigterm' timed out. Killing." with a pactl child killed alongside.
-    #
-    # SIGKILL is the bad outcome, not the hang itself: it skips the remaining
-    # cleanup and leaves module-echo-cancel loaded, and a leaked module
-    # renumbers every other application's capture device list. So the budget
-    # here is deliberately well under TimeoutStopSec -- finishing cleanup
-    # imperfectly on our own terms beats being killed mid-way through it.
+    # Bounded drain: `await task` after cancel() waits on `finally` cleanup
+    # (closing the capture stream, pactl) that can block forever. The budget
+    # stays under TimeoutStopSec so we exit on our terms, not by SIGKILL.
     pending = [*loops.values(), *watchers]
     done, still_running = await asyncio.wait(pending, timeout=SHUTDOWN_DRAIN_S)
     for task in done:
@@ -174,16 +158,8 @@ def _await_chain(task: asyncio.Task) -> str:
 
 
 def _install_signal_handlers(loop: asyncio.AbstractEventLoop, stop: asyncio.Event) -> None:
-    def _request_stop() -> None:
-        stop.set()
-
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _request_stop)
-        except NotImplementedError:
-            # Signal handlers via the event loop aren't available on all
-            # platforms (e.g. Windows); fall back to default handling.
-            pass
+        loop.add_signal_handler(sig, stop.set)
 
 
 async def run() -> bool:
@@ -224,11 +200,10 @@ def main(argv: list[str] | None = None) -> int:
     clean = False
     with contextlib.suppress(KeyboardInterrupt):
         clean = asyncio.run(run())
-    # Every resource is released by now: capture closed, echo-cancel
-    # unloaded, memory flushed. Interpreter teardown (module GC, PortAudio and
-    # onnxruntime atexit hooks) then costs ~200 ms of a stop for nothing, so
-    # skip it. Non-zero after abandoned tasks tells the unit's ExecStopPost to
-    # sweep echo-cancel, since their cleanup may not have run.
+    # Every resource is released by now: capture closed, memory flushed.
+    # Interpreter teardown (module GC, PortAudio and onnxruntime atexit hooks)
+    # then costs ~200 ms of a stop for nothing, so skip it. Non-zero after
+    # abandoned tasks marks the stop as failed for the unit.
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(0 if clean else 1)

@@ -6,8 +6,6 @@ import io
 
 from friday.core import logfmt
 
-STRIP = str.maketrans("", "", "")
-
 
 def _plain(text: str) -> str:
     """Text with ANSI escapes removed."""
@@ -70,7 +68,6 @@ def test_no_color_env_disables(monkeypatch):
 
 def test_non_tty_is_not_coloured(monkeypatch):
     monkeypatch.delenv("NO_COLOR", raising=False)
-    monkeypatch.delenv("FRIDAY_COLOR", raising=False)
     assert logfmt.enabled(io.StringIO()) is False
 
 

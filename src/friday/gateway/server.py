@@ -1,11 +1,6 @@
 """The FRIDAY gateway: one WebSocket control plane in front of the voice loop.
 
-Why this exists. Before it, "running FRIDAY" meant a foreground process
-attached to a terminal, and the only way to ask it anything was to speak. That
-makes three ordinary things impossible: checking whether she is alive without
-watching a tty, driving a turn from a script or a phone, and restarting the
-process under a supervisor without losing the ability to observe it. The
-gateway is the seam that fixes all three.
+It lets scripts, phones and supervisors check and drive FRIDAY without a tty.
 
 Shape, borrowed from openclaw's gateway:
 
@@ -40,7 +35,7 @@ import re
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from friday import delegate
@@ -71,7 +66,7 @@ HANDSHAKE_TIMEOUT_S = 10.0
 
 # Upper bound on waiting for connection handlers to drain at shutdown. Short on
 # purpose: dropping a client's last frame is a far smaller harm than delaying
-# the microphone release and the echo-cancel unload behind it.
+# the microphone release behind it.
 CLOSE_TIMEOUT_S = 2.0
 
 SERVER_NAME = "friday-gateway"
@@ -91,15 +86,12 @@ _JOB_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 @dataclass
 class Client:
-    """One connected peer, and the identity it claimed at connect time."""
+    """One connected peer."""
 
     id: int
     peer: str
     send: Callable[[str], Awaitable[None]]
     connected: bool = False
-    protocol: int = 0
-    info: dict[str, Any] = field(default_factory=dict)
-    connected_at: float = 0.0
 
 
 class Gateway:
@@ -119,21 +111,17 @@ class Gateway:
         token: str | None = None,
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
-        limiter: gauth.RateLimiter | None = None,
-        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._loop_ref = loop_ref
         self._token = token if token is not None else gauth.load_or_create_token()
         self.host = host
         self.port = port
-        self._limiter = limiter or gauth.RateLimiter()
-        self._clock = clock
+        self._limiter = gauth.RateLimiter()
         self._clients: dict[int, Client] = {}
         self._next_id = 0
-        self._started_at = clock()
+        self._started_at = time.monotonic()
         self._server: Any = None
         self._async_loop: asyncio.AbstractEventLoop | None = None
-        self._turns_served = 0
         self._jobs: dict[str, asyncio.subprocess.Process] = {}
         self._job_tasks: set[asyncio.Task] = set()
 
@@ -174,14 +162,8 @@ class Gateway:
             _signal_group(proc, signal.SIGKILL)
         if self._server is not None:
             self._server.close()
-            # Bounded. wait_closed() waits for in-flight connection handlers to
-            # finish, which makes shutdown depend on a remote peer's
-            # cooperation: a client that died mid-close-handshake can hold this
-            # open indefinitely. Shutdown must never be blockable from the
-            # network -- the process is holding the microphone and, on this
-            # machine, an echo-cancel module whose cleanup runs after this
-            # point. Leaking that module renumbers every other application's
-            # device list, which is the bug that silently broke Chrome.
+            # Bounded: wait_closed() waits on remote peers, and shutdown must
+            # not be blockable from the network.
             with contextlib.suppress(Exception, asyncio.TimeoutError):
                 await asyncio.wait_for(self._server.wait_closed(),
                                        timeout=CLOSE_TIMEOUT_S)
@@ -196,29 +178,25 @@ class Gateway:
 
     # ------------------------------------------------------------------- events
 
-    def _on_indicator(self, state: indicator.State, detail: str) -> None:
-        """Indicator observer. Runs on the *caller's* thread, which may not be
-        the event loop's, so the actual send is hopped across with
-        call_soon_threadsafe rather than touched directly."""
+    def _broadcast_threadsafe(self, name: str, payload: dict[str, Any]) -> None:
+        """Observers run on the *caller's* thread, which may not be the event
+        loop's, so the actual send is hopped across with call_soon_threadsafe
+        rather than touched directly."""
         loop = self._async_loop
         if loop is None or loop.is_closed():
             return
-        payload = {"state": state.value, "detail": detail}
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(
-                lambda: asyncio.ensure_future(self.broadcast("state.changed", payload))
+                lambda: asyncio.ensure_future(self.broadcast(name, payload))
             )
+
+    def _on_indicator(self, state: indicator.State, detail: str) -> None:
+        self._broadcast_threadsafe("state.changed", {"state": state.value, "detail": detail})
 
     def _on_agent_done(self, info: dict[str, Any]) -> None:
         """A delegated coding-agent session finished: tell every client, so a
         task started from the phone reports back to the phone."""
-        loop = self._async_loop
-        if loop is None or loop.is_closed():
-            return
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(
-                lambda: asyncio.ensure_future(self.broadcast("agent.done", dict(info)))
-            )
+        self._broadcast_threadsafe("agent.done", dict(info))
 
     async def broadcast(self, name: str, data: dict[str, Any]) -> None:
         """Push an event to every *connected* client.
@@ -300,8 +278,6 @@ class Gateway:
         except ProtocolError as exc:
             await self._safe_send(client, err(request.id, exc.code, exc.message))
             return client.connected
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:  # noqa: BLE001
             # Detail withheld from the wire on purpose: an unexpected traceback
             # can carry file paths and, in this process, fragments of prompts.
@@ -346,10 +322,6 @@ class Gateway:
 
         self._limiter.reset(client.peer)
         client.connected = True
-        client.protocol = protocol
-        client.connected_at = self._clock()
-        raw_info = params.get("client")
-        client.info = raw_info if isinstance(raw_info, dict) else {}
 
         return {
             "protocol": protocol,
@@ -373,7 +345,7 @@ class Gateway:
         lp = self._loop_ref()
         return {
             "ok": True,
-            "uptime_s": round(self._clock() - self._started_at, 3),
+            "uptime_s": round(time.monotonic() - self._started_at, 3),
             "state": indicator.current().value,
             "voice_loop": lp is not None,
             "clients": sum(1 for c in self._clients.values() if c.connected),
@@ -474,7 +446,6 @@ class Gateway:
         lp = self._loop_ref()
         if lp is None:
             raise ProtocolError(ErrorCode.UNAVAILABLE, "voice loop not running")
-        self._turns_served += 1
         if not stream:
             turn = await lp.ask(text, speak=speak)
         else:

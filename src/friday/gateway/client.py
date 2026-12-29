@@ -109,8 +109,6 @@ class GatewayClient:
                 future = self._pending.pop(str(payload.get("id")), None)
                 if future is not None and not future.done():
                     future.set_result(payload)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             pass
         finally:
@@ -149,6 +147,24 @@ class GatewayClient:
     @property
     def events(self) -> list[tuple[str, dict]]:
         return list(self._events)
+
+
+async def call(method: str, params: dict | None = None, *,
+               open_timeout: float, timeout: float) -> tuple[dict, dict | None]:
+    """One short-lived request: (connect reply, request reply).
+
+    The request reply is None when the connect was rejected. Transport
+    failures raise.
+    """
+    client = GatewayClient()
+    try:
+        await asyncio.wait_for(client.open(), timeout=open_timeout)
+        hello = await client.connect(name="friday-cli")
+        if not hello.get("ok"):
+            return hello, None
+        return hello, await client.request(method, params or {}, timeout=timeout)
+    finally:
+        await client.close()
 
 
 async def smoke(url: str, token: str | None, *, ask: str | None,
@@ -211,8 +227,7 @@ async def smoke(url: str, token: str | None, *, ask: str | None,
                 # An empty reply is a failure, not a pass. A turn that routes,
                 # reports no error and says nothing is the worst outcome to
                 # treat as green: the user asked and FRIDAY silently ignored
-                # them. This caught a real case where the daemon's working
-                # directory left it outside any git repo.
+                # them.
                 print("smoke: ask produced an empty reply "
                       f"(tier={res.get('tier')!r})", file=sys.stderr)
                 return 6
