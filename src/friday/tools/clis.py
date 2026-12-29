@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from friday.core import events
 from friday.core.paths import FRIDAY_HOME
 from friday.permissions import Risk
 
@@ -88,7 +89,25 @@ class Cli:
         """Whether this call matches one of the `sends` command prefixes."""
         if not isinstance(args, list):
             return bool(self.sends)  # malformed: treat as the riskier case
-        return any(args[: len(prefix)] == list(prefix) for prefix in self.sends)
+        return any(_runs(args, prefix) for prefix in self.sends)
+
+
+def _runs(args: list, command: tuple[str, ...]) -> bool:
+    """Whether `args` invoke `command`, with options allowed before and between
+    its words. Which options take a value is unknown, so both readings count."""
+    starts = {0}
+    for word in command:
+        reach: set[int] = set()
+        todo = list(starts)
+        while todo:
+            i = todo.pop()
+            if i >= len(args) or i in reach:
+                continue
+            reach.add(i)
+            if str(args[i]).startswith("-"):
+                todo += [i + 1, i + 2]
+        starts = {i + 1 for i in reach if args[i] == word}
+    return bool(starts)
 
 
 def _search_path() -> str:
@@ -101,14 +120,19 @@ def which(program: str) -> str | None:
     return shutil.which(program, path=_search_path())
 
 
+def _strings(entry: dict, key: str) -> list[str]:
+    value = entry.get(key, [])
+    if not isinstance(value, list):
+        raise ValueError(f"{key} must be a list")
+    return [str(v) for v in value]
+
+
 def _parse(path: Path, *, generated: bool = False) -> list[Cli]:
     try:
         data = tomllib.loads(path.read_text())
     except FileNotFoundError:
         return []
     except (OSError, tomllib.TOMLDecodeError) as exc:
-        from friday.core import events
-
         events.emit("clis", "config unreadable", path=str(path), error=str(exc))
         return []
     clis = []
@@ -119,17 +143,20 @@ def _parse(path: Path, *, generated: bool = False) -> list[Cli]:
         program = which(str(entry.get("command", name)))
         if risk is None or program is None:
             continue
-        clis.append(Cli(
-            name=name,
-            program=program,
-            about=str(entry.get("about", "")).strip(),
-            risk=risk,
-            private=bool(entry.get("private", False)),
-            sends=tuple(tuple(str(s).split()) for s in entry.get("sends", ()) if str(s).split()),
-            deny=frozenset(str(d) for d in entry.get("deny", ())),
-            timeout=float(entry.get("timeout", DEFAULT_TIMEOUT)),
-            generated=generated,
-        ))
+        try:
+            clis.append(Cli(
+                name=name,
+                program=program,
+                about=str(entry.get("about", "")).strip(),
+                risk=risk,
+                private=bool(entry.get("private", False)),
+                sends=tuple(tuple(s.split()) for s in _strings(entry, "sends") if s.split()),
+                deny=frozenset(_strings(entry, "deny")),
+                timeout=float(entry.get("timeout", DEFAULT_TIMEOUT)),
+                generated=generated,
+            ))
+        except (TypeError, ValueError) as exc:
+            events.emit("clis", "entry skipped", name=name, error=str(exc))
     return clis
 
 
@@ -423,10 +450,11 @@ def check_args(cli: Cli, args: object) -> list[str]:
         )
     if len(args) > MAX_ARGS or any(len(a) > MAX_ARG_CHARS or "\0" in a for a in args):
         raise PermissionDenied("arguments too long or malformed")
-    asks_help = any(a in ("-h", "--help", "help") for a in args)
-    if args[0] in cli.deny and not asks_help:
+    asks_help = "-h" in args or "--help" in args or args[1:] == ["help"]
+    denied = next((d for d in sorted(cli.deny) if _runs(args, (d,))), None)
+    if denied and not asks_help:
         raise PermissionDenied(
-            f"`{cli.name} {args[0]}` is not available by voice (interactive, "
+            f"`{cli.name} {denied}` is not available by voice (interactive, "
             "long-running or costly); the user can run it in a terminal"
         )
     return args

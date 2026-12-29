@@ -67,6 +67,34 @@ def test_no_arguments_and_denied_commands_are_refused_but_help_is_not(fake_cli):
     assert "--help" in asyncio.run(clis.run(fake_cli, ["login", "--help"]))
 
 
+@pytest.mark.parametrize("args", [
+    ["--json", "mail", "send"],
+    ["--config", "x.toml", "mail", "send"],
+    ["mail", "--account", "thd", "send", "--to", "x"],
+])
+def test_options_do_not_hide_a_send_command(fake_cli, args):
+    assert fake_cli.sends_with(args)
+
+
+def test_reading_commands_are_not_mistaken_for_sends(fake_cli):
+    assert not fake_cli.sends_with(["mail", "list", "send"])
+    assert not fake_cli.sends_with(["-v"] * 32)
+
+
+@pytest.mark.parametrize("args", [["-v", "login"], ["--config", "x", "login"], ["login", "--user", "help"]])
+def test_options_and_help_words_do_not_hide_a_denied_command(fake_cli, args):
+    with pytest.raises(PermissionDenied, match="not available by voice"):
+        clis.check_args(fake_cli, args)
+
+
+def test_a_malformed_entry_is_skipped_not_fatal(tmp_path):
+    config = tmp_path / "clis.toml"
+    config.write_text(
+        '[a]\ncommand = "sh"\ntimeout = "30s"\n[b]\ncommand = "sh"\nsends = "send"\n[c]\ncommand = "sh"\n'
+    )
+    assert [c.name for c in clis.load(config)] == ["c"]
+
+
 def test_a_hanging_cli_is_killed_at_its_timeout(fake_cli):
     quick = dataclasses.replace(fake_cli, timeout=0.5)
     assert "timed out after 0.5s" in asyncio.run(clis.run(quick, ["sleep"]))
