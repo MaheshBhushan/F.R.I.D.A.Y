@@ -39,11 +39,10 @@ CHUNK_BYTES = int(SAMPLE_RATE * CHUNK_MS / 1000) * 2  # 16-bit samples
 # and leave a gap. The bound caps memory; `stop()` drains it for preempts.
 AUDIO_QUEUE_CHUNKS = 30_000 // CHUNK_MS
 
-# Sentence/clause boundary: greedily consume non-terminator text up to and
-# including a run of .!? , then trailing whitespace (or end of buffer). This
-# is intentionally approximate (it will split "3.14" too) -- good enough for
-# "start speaking the first sentence", not a real sentence tokenizer.
-_SENTENCE_RE = re.compile(r"[^.!?]*[.!?]+(?:\s+|$)")
+# A sentence ends at a run of .!? followed by whitespace or the end of the
+# buffer, so the dots in "3.14" and "example.com" stay inside it. A buffer that
+# ends in "3." waits for the next token, which may be the decimals.
+_SENTENCE_RE = re.compile(r".*?[.!?]+(?:\s+|(?<!\d\.)$)", re.DOTALL)
 
 _DEFAULT_INTERRUPT_PHRASES = ("stop", "wait")
 

@@ -70,6 +70,15 @@ def test_sentence_splitter_extracts_ready_sentences_only():
     assert remainder == "How are you"
 
 
+def test_sentence_splitter_keeps_dots_inside_words_and_numbers():
+    text = "Pi is 3.14 today. See example.com or loop.py now! Bye"
+    assert split_ready_sentences(text) == (
+        ["Pi is 3.14 today.", "See example.com or loop.py now!"], "Bye")
+    # Streamed: the decimals may still be on their way.
+    assert split_ready_sentences("Pi is 3.") == ([], "Pi is 3.")
+    assert split_ready_sentences("Let me check.") == (["Let me check."], "")
+
+
 def test_first_audio_precedes_stream_exhaustion():
     async def scenario():
         events: list = []
