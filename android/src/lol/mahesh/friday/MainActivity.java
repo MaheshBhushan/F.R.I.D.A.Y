@@ -838,6 +838,9 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
             ask.reply.setText(errorOf(response));
             ask.reply.setTextColor(ERROR);
             ask.meta.setText(formatMs(now - ask.sentAt));
+            // Give the microphone back to the wake word and the laptop.
+            conversation = false;
+            turnSettled();
             return;
         }
         String reply = r.optString("reply");
