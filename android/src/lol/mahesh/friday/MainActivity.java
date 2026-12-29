@@ -38,7 +38,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.json.JSONArray;
-import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayDeque;
@@ -441,12 +440,7 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
     }
 
     private void showRecent() {
-        JSONObject params = new JSONObject();
-        try {
-            params.put("limit", 10);
-        } catch (JSONException e) {
-            throw new IllegalStateException(e);
-        }
+        JSONObject params = FridayLink.json("limit", 10);
         LINK.request("spans.recent", params, response -> {
             JSONObject r = response.optJSONObject("result");
             if (!response.optBoolean("ok") || r == null) {
@@ -471,11 +465,10 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         if (text.isEmpty()) {
             return;
         }
-        boolean shell = text.startsWith("$ ") || shellMode.isChecked();
         input.setText("");
         if (text.startsWith("$ ")) {
             runShell(text.substring(2).trim());
-        } else if (shell) {
+        } else if (shellMode.isChecked()) {
             runShell(text);
         } else {
             ask(text);
@@ -533,12 +526,7 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
             return;
         }
         laptopHeld = seconds > 0;
-        JSONObject params = new JSONObject();
-        try {
-            params.put("seconds", seconds);
-        } catch (JSONException e) {
-            throw new IllegalStateException(e);
-        }
+        JSONObject params = FridayLink.json("seconds", seconds);
         LINK.request("voice.hold", params, null);
     }
 
@@ -593,15 +581,9 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         });
         scrollDown();
 
-        JSONObject request = new JSONObject();
-        try {
-            request.put("command", command).put("job", job);
-            if (!cwd.isEmpty()) {
-                request.put("cwd", cwd);
-            }
-        } catch (JSONException e) {
-            throw new IllegalStateException(e);
-        }
+        JSONObject request = cwd.isEmpty()
+                ? FridayLink.json("command", command, "job", job)
+                : FridayLink.json("command", command, "job", job, "cwd", cwd);
         LINK.request("shell", request, response -> {
             if (!response.optBoolean("ok")) {
                 jobs.remove(job);
@@ -620,12 +602,7 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         if (!jobs.containsKey(job)) {
             return;
         }
-        JSONObject params = new JSONObject();
-        try {
-            params.put("job", job);
-        } catch (JSONException e) {
-            throw new IllegalStateException(e);
-        }
+        JSONObject params = FridayLink.json("job", job);
         LINK.request("shell.kill", params, response -> {
             Job running = jobs.get(job);
             if (running != null) {
@@ -803,12 +780,7 @@ public final class MainActivity extends Activity implements FridayLink.Listener 
         Ask ask = new Ask(reply, meta);
         asks.addLast(ask);
         scrollDown();
-        JSONObject params = new JSONObject();
-        try {
-            params.put("text", text).put("stream", true).put("speak", speakLaptop.isChecked());
-        } catch (JSONException e) {
-            throw new IllegalStateException(e);
-        }
+        JSONObject params = FridayLink.json("text", text, "stream", true, "speak", speakLaptop.isChecked());
         LINK.request("ask", params, response -> finish(ask, response));
     }
 

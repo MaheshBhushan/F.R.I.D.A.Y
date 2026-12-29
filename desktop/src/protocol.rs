@@ -12,7 +12,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The only protocol version the gateway speaks today.
+/// The protocol version this client offers.
 pub const PROTOCOL: u32 = 1;
 
 pub const CLIENT_NAME: &str = "friday-desktop";
@@ -114,7 +114,6 @@ pub struct MicState {
 pub struct Owner {
     pub label: String,
     pub tier: String,
-    pub priority: i64,
     pub preempts_friday: bool,
 }
 

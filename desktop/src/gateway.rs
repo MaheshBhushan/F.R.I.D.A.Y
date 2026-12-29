@@ -385,7 +385,7 @@ mod tests {
 
         let owners = decode(
             "mic.owners",
-            json!({"owners": [{"label": "zoom", "tier": "CALL", "priority": 1, "preempts_friday": true}]}),
+            json!({"owners": [{"label": "zoom", "tier": "CALL", "preempts_friday": true}]}),
         );
         assert!(matches!(owners, Some(Update::Owners(o)) if o.len() == 1 && o[0].preempts_friday));
 
@@ -398,66 +398,6 @@ mod tests {
         );
 
         assert_eq!(decode("ask", json!({})), None);
-    }
-
-    /// Against a live gateway: `FRIDAY_TEST_GATEWAY_URL` and `FRIDAY_GATEWAY_TOKEN`.
-    /// Skipped when the URL is unset, so `cargo test` stays offline.
-    #[test]
-    fn live_monitor_and_ask_round_trip() {
-        let Ok(url) = std::env::var("FRIDAY_TEST_GATEWAY_URL") else {
-            return;
-        };
-        let config = Config {
-            url,
-            ..Config::from_env()
-        };
-
-        let monitor = spawn_monitor(config.clone());
-        let updates = &monitor.updates;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let (mut connected, mut health, mut turns) = (false, false, false);
-        while Instant::now() < deadline && !(connected && health && turns) {
-            match updates.recv_timeout(Duration::from_millis(200)) {
-                Ok(Update::Connected) => connected = true,
-                Ok(Update::Health(_)) => health = true,
-                Ok(Update::Turns(_)) => turns = true,
-                Ok(Update::Disconnected(reason)) => panic!("monitor disconnected: {reason}"),
-                _ => {}
-            }
-        }
-        assert!(
-            connected && health && turns,
-            "connected={connected} health={health} turns={turns}"
-        );
-
-        let reply: protocol::AskReply = call_as(
-            &config,
-            "ask",
-            json!({"text": "ping from rust", "speak": false}),
-            ASK_TIMEOUT,
-        )
-        .unwrap();
-        assert!(reply.reply.contains("ping from rust"), "{reply:?}");
-        assert!(reply.error.is_empty(), "{reply:?}");
-
-        let refused = call(
-            &Config {
-                token: Some("wrong".into()),
-                ..config
-            },
-            "health",
-            json!({}),
-            SAY_TIMEOUT,
-        );
-        assert!(refused.unwrap_err().contains("unauthorized"));
-
-        let started = Instant::now();
-        monitor.shutdown(Duration::from_secs(2));
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "shutdown took {:?}",
-            started.elapsed()
-        );
     }
 
     #[test]

@@ -15,7 +15,6 @@ import android.media.MediaRecorder;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 
@@ -138,7 +137,6 @@ public final class WakeService extends Service {
         synchronized (lock) {
             paused = true;
         }
-        Log.i(TAG, "paused for a turn");
         main.removeCallbacks(resumeTimeout);
         main.postDelayed(resumeTimeout, PAUSE_LIMIT_MS);
     }
@@ -146,9 +144,6 @@ public final class WakeService extends Service {
     private void resume() {
         main.removeCallbacks(resumeTimeout);
         synchronized (lock) {
-            if (paused) {
-                Log.i(TAG, "listening for the wake word again");
-            }
             paused = false;
             lock.notifyAll();
         }
@@ -182,8 +177,6 @@ public final class WakeService extends Service {
                         Math.max(AudioRecord.getMinBufferSize(WakeDetector.SAMPLE_RATE,
                                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), WakeDetector.CHUNK * 8));
                 String heard = null;
-                long busyNs = 0;
-                int frames = 0;
                 try {
                     recorder.startRecording();
                     while (running && heard == null && !isPaused()) {
@@ -195,27 +188,13 @@ public final class WakeService extends Service {
                             }
                             offset += n;
                         }
-                        long t0 = SystemClock.elapsedRealtimeNanos();
                         heard = detector.feed(chunk);
-                        busyNs += SystemClock.elapsedRealtimeNanos() - t0;
-                        if (++frames % 750 == 0) {
-                            // Once a minute: the share of each 80 ms frame spent on inference.
-                            Log.i(TAG, String.format("inference %.1f ms per 80 ms frame",
-                                    busyNs / 1e6 / 750));
-                            busyNs = 0;
-                        }
-                        for (int m = 0; m < detector.modelCount(); m++) {
-                            if (detector.score(m) >= 0.1f) {
-                                Log.d(TAG, "score " + detector.name(m) + "=" + detector.score(m));
-                            }
-                        }
                     }
                 } finally {
                     recorder.stop();
                     recorder.release();
                 }
                 if (heard != null) {
-                    Log.i(TAG, "wake: " + heard);
                     synchronized (lock) {
                         paused = true;
                     }

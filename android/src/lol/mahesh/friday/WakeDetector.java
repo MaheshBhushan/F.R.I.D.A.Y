@@ -68,7 +68,7 @@ final class WakeDetector implements AutoCloseable {
         options.setInterOpNumThreads(1);
         mel = env.createSession(melModel, options);
         embedding = env.createSession(embeddingModel, options);
-        vad = vadThreshold > 0 ? env.createSession(vadModel, options) : null;
+        vad = env.createSession(vadModel, options);
         this.names = names.clone();
         models = new OrtSession[wakeModels.length];
         modelFrames = new int[wakeModels.length];
@@ -137,22 +137,20 @@ final class WakeDetector implements AutoCloseable {
             scores[m] = predictions[m] < 5 ? 0f : score;
             predictions[m]++;
         }
-        if (vad != null) {
-            float sum = 0f;
-            for (int offset = 0; offset < CHUNK; offset += VAD_FRAME) {
-                sum += vadFrame(chunk, offset);
-            }
-            vadScores.add(sum / (CHUNK / VAD_FRAME));
-            trim(vadScores, VAD_MAX);
-            // Max VAD over the 3 frames 0.32-0.56 s before this one.
-            float voice = 0f;
-            int n = vadScores.size();
-            for (int i = Math.max(0, n - 7); i < Math.max(0, n - 4); i++) {
-                voice = Math.max(voice, vadScores.get(i));
-            }
-            if (voice < vadThreshold) {
-                java.util.Arrays.fill(scores, 0f);
-            }
+        float sum = 0f;
+        for (int offset = 0; offset < CHUNK; offset += VAD_FRAME) {
+            sum += vadFrame(chunk, offset);
+        }
+        vadScores.add(sum / (CHUNK / VAD_FRAME));
+        trim(vadScores, VAD_MAX);
+        // Max VAD over the 3 frames 0.32-0.56 s before this one.
+        float voice = 0f;
+        int n = vadScores.size();
+        for (int i = Math.max(0, n - 7); i < Math.max(0, n - 4); i++) {
+            voice = Math.max(voice, vadScores.get(i));
+        }
+        if (voice < vadThreshold) {
+            java.util.Arrays.fill(scores, 0f);
         }
 
         fed++;
@@ -174,19 +172,6 @@ final class WakeDetector implements AutoCloseable {
         }
         hits = 0;
         return names[best];
-    }
-
-    /** Latest gated score of each model, for diagnostics. */
-    float score(int model) {
-        return scores[model];
-    }
-
-    String name(int model) {
-        return names[model];
-    }
-
-    int modelCount() {
-        return names.length;
     }
 
     private List<float[]> melspectrogram(short[] samples, int length) throws OrtException {
@@ -280,9 +265,7 @@ final class WakeDetector implements AutoCloseable {
     public void close() throws OrtException {
         mel.close();
         embedding.close();
-        if (vad != null) {
-            vad.close();
-        }
+        vad.close();
         for (OrtSession session : models) {
             session.close();
         }

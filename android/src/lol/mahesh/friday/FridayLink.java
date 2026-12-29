@@ -112,8 +112,17 @@ final class FridayLink {
         }
     }
 
-    boolean isRunning() {
-        return running;
+    /** Builds an object from alternating key, value arguments. */
+    static JSONObject json(Object... kv) {
+        JSONObject object = new JSONObject();
+        try {
+            for (int i = 0; i < kv.length; i += 2) {
+                object.put((String) kv[i], kv[i + 1]);
+            }
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+        return object;
     }
 
     /** Drops the current socket so the reader reconnects at once (network change). */
@@ -133,15 +142,8 @@ final class FridayLink {
         String frame;
         synchronized (this) {
             String id = "a" + (++nextId);
-            try {
-                frame = new JSONObject()
-                        .put("id", id)
-                        .put("method", method)
-                        .put("params", params == null ? new JSONObject() : params)
-                        .toString();
-            } catch (JSONException e) {
-                throw new IllegalStateException(e);
-            }
+            frame = json("id", id, "method", method,
+                    "params", params == null ? new JSONObject() : params).toString();
             if (reply != null) {
                 pending.put(id, reply);
             }
@@ -296,13 +298,8 @@ final class FridayLink {
     }
 
     private void failPending() {
-        JSONObject failure;
-        try {
-            failure = new JSONObject().put("ok", false).put("error",
-                    new JSONObject().put("code", "disconnected").put("message", "connection to the laptop dropped"));
-        } catch (JSONException e) {
-            throw new IllegalStateException(e);
-        }
+        JSONObject failure = json("ok", false, "error",
+                json("code", "disconnected", "message", "connection to the laptop dropped"));
         // Queued frames were never sent and keep their replies; sent ones are lost.
         List<String> waiting;
         synchronized (this) {
