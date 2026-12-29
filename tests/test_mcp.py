@@ -2,24 +2,16 @@
 
 import asyncio
 import copy
-import functools
 import json
 import os
 import sys
 from pathlib import Path
 
 import pytest
+from _helpers import sync
 
 from friday import permissions
 from friday.tools import execute, forecast, mcp
-
-
-def sync(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        return asyncio.run(fn(*args, **kwargs))
-    return wrapper
-
 
 ARGS = {"series_id": "load", "horizon_steps": 3}
 PAYLOAD = {"series_id": "load", "unit": "kW", "values": [1, 2, 3]}

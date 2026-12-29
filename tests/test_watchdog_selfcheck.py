@@ -42,9 +42,8 @@ def test_watchdog_interrupts_a_block_in_c(tmp_path):
     assert "treated as a hang" in done.stdout + done.stderr
 
 
-def test_watchdog_can_be_disabled_and_parses_bad_values():
+def test_watchdog_can_be_disabled_and_parses_bad_values(monkeypatch):
     import importlib.util
-    import os
     import pathlib
 
     # Loaded by path, not `from tests import conftest`: making tests/ a package
@@ -54,16 +53,9 @@ def test_watchdog_can_be_disabled_and_parses_bad_values():
     ct = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ct)
 
-    saved = os.environ.get("FRIDAY_TEST_TIMEOUT")
-    try:
-        os.environ["FRIDAY_TEST_TIMEOUT"] = "0"
-        assert ct._timeout() == 0            # 0 disables, e.g. under a debugger
-        os.environ["FRIDAY_TEST_TIMEOUT"] = "not-a-number"
-        assert ct._timeout() == ct.DEFAULT_TIMEOUT_S
-        os.environ.pop("FRIDAY_TEST_TIMEOUT")
-        assert ct._timeout() == ct.DEFAULT_TIMEOUT_S
-    finally:
-        if saved is None:
-            os.environ.pop("FRIDAY_TEST_TIMEOUT", None)
-        else:
-            os.environ["FRIDAY_TEST_TIMEOUT"] = saved
+    monkeypatch.setenv("FRIDAY_TEST_TIMEOUT", "0")
+    assert ct._timeout() == 0            # 0 disables, e.g. under a debugger
+    monkeypatch.setenv("FRIDAY_TEST_TIMEOUT", "not-a-number")
+    assert ct._timeout() == ct.DEFAULT_TIMEOUT_S
+    monkeypatch.delenv("FRIDAY_TEST_TIMEOUT", raising=False)
+    assert ct._timeout() == ct.DEFAULT_TIMEOUT_S

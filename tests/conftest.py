@@ -2,8 +2,7 @@
 
 A test that hangs is worse than a test that fails: it produces no output, and
 under a CI runner or a `timeout` wrapper whose signal has been redirected it can
-sit there indefinitely. One did exactly that here -- five hours on an unbounded
-`subprocess.Popen.wait()` -- and nothing reported it.
+sit there indefinitely.
 
 SIGALRM rather than a plugin, because it needs no new dependency and it fires
 even when the main thread is blocked in C (`waitpid`, `read`, PortAudio),

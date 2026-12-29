@@ -2,6 +2,8 @@ import asyncio
 import sys
 import types
 
+import pytest
+
 from friday import backend_comparison as comparison
 from friday.brain import LLMEvent, ToolCall, configured_transport
 
@@ -32,8 +34,6 @@ def test_fixed_suite_scores_quality_and_tool_routing():
 
 
 def test_backend_selection_defaults_to_gemini_and_validates(monkeypatch):
-    import pytest
-
     from friday import local_transformers
 
     class StubTransformersTransport:

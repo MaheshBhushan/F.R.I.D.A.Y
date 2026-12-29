@@ -10,10 +10,11 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
+from _helpers import NullOutput
 
 from friday import brain
 from friday import loop as loop_mod
-from friday.audio.capture import FRAME_BYTES, AudioCaptureService, AudioMetrics
+from friday.audio.capture import FRAME_BYTES, AudioCaptureService
 from friday.audio.manager import AudioResourceManager
 from friday.core.spans import TurnSpan
 from friday.voice import stt, tts, wake
@@ -53,9 +54,9 @@ class CountVAD:
         self.frames = frames
         self.seen = 0
 
-    def feed(self, chunk: bytes) -> bool:
+    def feed(self, chunk: bytes) -> stt.SpeechSignal:
         self.seen += 1
-        return self.seen >= self.frames
+        return stt.SpeechSignal.PAUSE if self.seen >= self.frames else stt.SpeechSignal.NONE
 
 
 class ScriptedSTT:
@@ -128,25 +129,22 @@ class Speaker:
         self.is_speaking = False
 
 
-class Sink:
-    def write(self, chunk: bytes) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
-
-
-def _detection() -> wake.WakeDetection:
+def _detection(
+    chunks: tuple[bytes, ...] = (), preroll: bytes = b"\x00" * FRAME_BYTES, close: bool = True
+) -> wake.WakeDetection:
     live: asyncio.Queue[bytes | None] = asyncio.Queue()
-    live.put_nowait(None)
+    for chunk in chunks:
+        live.put_nowait(chunk)
+    if close:
+        live.put_nowait(None)
     return wake.WakeDetection(
         model="friday",
         score=0.99,
         timestamp=0.0,
         turn_id="",
-        preroll=b"\x00" * FRAME_BYTES,
-        preroll_samples=FRAME_BYTES // 2,
-        preroll_seconds=0.02,
+        preroll=preroll,
+        preroll_samples=len(preroll) // 2,
+        preroll_seconds=len(preroll) / 32_000,
         live=live,
     )
 
@@ -214,7 +212,6 @@ def test_delayed_connect_preserves_exact_audio_and_routes_final(tmp_path, monkey
 
         assert transport.entered_at - transport.enter_started_at >= 0.5
         assert transport.sent == [_frame(i) for i in range(16)]
-        assert b"".join(transport.sent) == b"".join(_frame(i) for i in range(16))
         assert turn.transcript == "check what Codex is doing"
         assert turn.tier == "reasoning"
         assert played == [loop_mod.ACK_REASONING]
@@ -231,7 +228,6 @@ def test_delayed_connect_preserves_exact_audio_and_routes_final(tmp_path, monkey
         }
         assert required <= turn.stages.keys()
         assert capture.metrics.active_subscribers == 0
-        assert isinstance(capture.metrics, AudioMetrics)
         assert capture.metrics.frames_captured == 16
         assert capture.metrics.bytes_captured == 16 * FRAME_BYTES
         assert not [
@@ -522,18 +518,7 @@ def test_friday_stop_during_tts_cancels_friday_but_not_external_work(tmp_path):
 )
 def test_hard_stop_during_possible_end_bypasses_patient_deadline(updates, limit):
     async def run():
-        queue: asyncio.Queue = asyncio.Queue()
-        queue.put_nowait(b"\x01\x00" * (FRAME_BYTES // 2))
-        detection = wake.WakeDetection(
-            model="friday",
-            score=1.0,
-            timestamp=0.0,
-            turn_id="hard-stop",
-            preroll=b"",
-            preroll_samples=0,
-            preroll_seconds=0,
-            live=queue,
-        )
+        detection = _detection((b"\x01\x00" * (FRAME_BYTES // 2),), preroll=b"", close=False)
         transport = ScriptedSTT(
             [TranscriptEvent("Friday stop", False, turn_event="Update") for _ in range(updates)],
             expected_audio=1,
@@ -606,7 +591,7 @@ def test_manager_capture_cancellation_drains_all_race_waiters():
         yield frames()
 
     async def run():
-        manager = AudioResourceManager(open_capture=opener, manage_echo_cancel=False)
+        manager = AudioResourceManager(open_capture=opener)
         stop = asyncio.Event()
         capture = asyncio.create_task(anext(manager.capture(stop)))
         await asyncio.sleep(0)
@@ -631,7 +616,7 @@ def test_tts_cleanup_preserves_outer_turn_cancellation(tmp_path):
     async def run():
         lp = loop_mod.VoiceLoop(
             tts_factory=lambda: tts.FakeSynthesisTransport(sentence_delay=10),
-            audio_output=Sink(),
+            audio_output=NullOutput(),
             spans_path=tmp_path / "spans.jsonl",
         )
         task = asyncio.create_task(
