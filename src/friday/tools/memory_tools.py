@@ -202,10 +202,12 @@ async def _run(argv: list[str], limit: int) -> str:
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=HISTORY_TIMEOUT)
-    except TimeoutError:
+    except (TimeoutError, asyncio.CancelledError) as exc:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return f"[{argv[0]} timed out]"
     text = out.decode(errors="replace").strip()
     return text[:limit] if text else "[no matches]"

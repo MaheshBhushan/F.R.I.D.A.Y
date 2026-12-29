@@ -303,6 +303,14 @@ def test_injection_safe_storage_and_query(tmp_path):
     mem.close()
 
 
+def test_search_matches_non_ascii_words(tmp_path):
+    mem = Memory(tmp_path / "m.db")
+    mem.record("Prefers Müller as the contact for Köln", kind="semantic")
+    assert len(mem.search("Müller")) == 1
+    assert len(mem.search("Köln contact")) == 1
+    mem.close()
+
+
 def test_fts5_available_on_this_python():
     import sqlite3 as s
 

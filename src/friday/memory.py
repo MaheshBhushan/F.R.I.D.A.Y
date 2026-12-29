@@ -122,7 +122,7 @@ def _check_fts5(conn: sqlite3.Connection) -> None:
 # legitimately contain any of these; a *query* built from raw user speech
 # must not let them reach MATCH unescaped, or it can throw (bad NEAR/column
 # syntax) or silently change what matches.
-_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_FTS_TOKEN_RE = re.compile(r"\w+")
 
 
 def _fts_query(raw: str) -> str | None:

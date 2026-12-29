@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 import pytest
 
@@ -53,6 +54,23 @@ def test_history_reports_a_missing_tool_instead_of_failing(tmp_path, monkeypatch
     monkeypatch.setenv("PATH", str(tmp_path))
     out = asyncio.run(memory_tools.recall_history("dealz", source="wiki"))
     assert out == "## wiki\n[wiki is not installed]"
+
+
+def test_a_cancelled_search_kills_its_child(fake_bins, tmp_path):
+    pidfile = tmp_path / "pid"
+    (fake_bins / "wiki").write_text(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 30\n")
+
+    async def scenario():
+        task = asyncio.create_task(memory_tools._run(["wiki"], 100))
+        while not (pidfile.exists() and pidfile.read_text().strip()):
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
 
 
 def test_history_output_taints_the_turn():
