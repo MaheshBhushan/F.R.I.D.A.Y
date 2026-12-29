@@ -38,9 +38,19 @@ from typing import Any
 
 from friday.gateway.protocol import DEFAULT_GATEWAY_PORT, PROTOCOL_MAX, PROTOCOL_MIN
 
-DEFAULT_URL = os.environ.get("FRIDAY_GATEWAY_URL") or (
-    f"ws://127.0.0.1:{os.environ.get('FRIDAY_GATEWAY_PORT', DEFAULT_GATEWAY_PORT)}"
-)
+
+def _default_url() -> str:
+    if url := os.environ.get("FRIDAY_GATEWAY_URL"):
+        return url
+    host = os.environ.get("FRIDAY_GATEWAY_HOST") or "127.0.0.1"
+    if host in ("0.0.0.0", "::"):  # a bind-all address is not one to dial
+        host = "127.0.0.1"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"ws://{host}:{os.environ.get('FRIDAY_GATEWAY_PORT', DEFAULT_GATEWAY_PORT)}"
+
+
+DEFAULT_URL = _default_url()
 REQUEST_TIMEOUT_S = 30.0
 
 

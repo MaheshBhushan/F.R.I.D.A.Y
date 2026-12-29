@@ -29,7 +29,9 @@ The panel reads the same settings as the `friday` CLI:
 
 | Variable | Default |
 |---|---|
-| `FRIDAY_GATEWAY_URL` | `ws://127.0.0.1:8765` |
+| `FRIDAY_GATEWAY_URL` | built from the host and port below |
+| `FRIDAY_GATEWAY_HOST` | `127.0.0.1` |
+| `FRIDAY_GATEWAY_PORT` | `8766` |
 | `FRIDAY_GATEWAY_TOKEN` | read from the token file |
 | `FRIDAY_GATEWAY_TOKEN_FILE` | `$FRIDAY_HOME/gateway-token` |
 | `FRIDAY_HOME` | `~/.friday` |

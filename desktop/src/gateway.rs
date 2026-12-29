@@ -25,7 +25,8 @@ use tungstenite::{Message, WebSocket};
 
 use crate::protocol::{self, Frame, Health, MicState, Owner, RecentTurns};
 
-const DEFAULT_URL: &str = "ws://127.0.0.1:8765";
+const LOOPBACK: &str = "127.0.0.1";
+const DEFAULT_PORT: &str = "8766";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Short, so the monitor loop can interleave reads with its poll schedule.
@@ -53,7 +54,9 @@ impl Config {
     /// `FRIDAY_GATEWAY_TOKEN` variable, then the token file. This never
     /// mints a token; the daemon does that on its first start.
     pub fn from_env() -> Self {
-        let url = std::env::var("FRIDAY_GATEWAY_URL").unwrap_or_else(|_| DEFAULT_URL.into());
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let url = var("FRIDAY_GATEWAY_URL")
+            .unwrap_or_else(|| default_url(var("FRIDAY_GATEWAY_HOST"), var("FRIDAY_GATEWAY_PORT")));
         let token = std::env::var("FRIDAY_GATEWAY_TOKEN")
             .ok()
             .filter(|t| !t.trim().is_empty())
@@ -64,6 +67,16 @@ impl Config {
             });
         Self { url, token }
     }
+}
+
+/// Mirrors `friday.gateway.client`: a bind-all host is dialled on loopback.
+fn default_url(host: Option<String>, port: Option<String>) -> String {
+    let host = match host.as_deref() {
+        None | Some("0.0.0.0" | "::") => LOOPBACK.to_string(),
+        Some(v6) if v6.contains(':') => format!("[{v6}]"),
+        Some(name) => name.to_string(),
+    };
+    format!("ws://{host}:{}", port.as_deref().unwrap_or(DEFAULT_PORT))
 }
 
 fn token_path() -> PathBuf {
@@ -448,9 +461,19 @@ mod tests {
     }
 
     #[test]
+    fn default_url_follows_the_daemon_host_and_port() {
+        assert_eq!(default_url(None, None), "ws://127.0.0.1:8766");
+        assert_eq!(
+            default_url(Some("0.0.0.0".into()), Some("9000".into())),
+            "ws://127.0.0.1:9000"
+        );
+        assert_eq!(default_url(Some("fd7a::1".into()), None), "ws://[fd7a::1]:8766");
+    }
+
+    #[test]
     fn open_without_token_explains_how_to_get_one() {
         let config = Config {
-            url: DEFAULT_URL.into(),
+            url: default_url(None, None),
             token: None,
         };
         let error = open(&config).unwrap_err();
