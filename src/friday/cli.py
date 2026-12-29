@@ -761,7 +761,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     timer = all(t.exists() for t in templates)
     if timer:
         for template in templates:
-            (UNIT_DIR / template.name).write_text(render_unit(template.read_text(), root))
+            text = template.read_text()
+            if template.name != TIMER_NAME:  # the timer names no path
+                text = render_unit(text, root)
+            (UNIT_DIR / template.name).write_text(text)
             print(f"{_mark(True)} installed {UNIT_DIR / template.name}")
 
     if subprocess.call(["systemctl", "--user", "daemon-reload"]) != 0:

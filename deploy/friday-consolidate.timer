@@ -1,6 +1,6 @@
 # Daily memory consolidation. `Persistent=true` runs a missed night once the
-# machine is back, which is the common case on a laptop. TEMPLATE: `friday
-# install` fills @ROOT@.
+# machine is back, which is the common case on a laptop. `friday install`
+# copies it.
 
 [Unit]
 Description=FRIDAY memory consolidation (daily)
