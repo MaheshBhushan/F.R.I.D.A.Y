@@ -8,28 +8,19 @@ called; sessions are cleaned up individually with `agents.stop`.
 
 from __future__ import annotations
 
-import asyncio
-import functools
 import shutil
 import subprocess
 import time
 import types
 
 import pytest
+from _helpers import sync
 
 from friday import agents
 from friday.permissions import Risk, risk_of
 from friday.tools import execute
 
 pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not installed")
-
-
-def sync(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        return asyncio.run(fn(*args, **kwargs))
-
-    return wrapper
 
 
 def _real_tmux(args: list[str]) -> subprocess.CompletedProcess:
@@ -214,8 +205,6 @@ def test_foreign_named_session_on_friday_socket_is_refused(foreign_session):
     # SESSION_PREFIX, the ownership guard must refuse to touch it.
     with pytest.raises(agents.ForeignSessionError):
         agents.capture("some-other-session")
-    with pytest.raises(agents.ForeignSessionError):
-        agents.send_keys("some-other-session", "rm -rf /", enter=True)
     with pytest.raises(agents.ForeignSessionError):
         agents.stop("some-other-session")
 

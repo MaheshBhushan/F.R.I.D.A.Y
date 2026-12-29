@@ -13,25 +13,15 @@ is named with `SESSION_PREFIX` so enumeration/kill paths refuse anything
 that doesn't match, even on the friday socket. `tmux kill-server` is never
 used.
 
-Ported from agent-overlay/src-tauri/src/{tmux.rs,parser.rs}:
-  - `classify_status()` is a direct port of `parser.rs::detect_status` (the
-    RUNNING_MARKERS / PERMISSION_MARKERS lists and the "scan a wider tail
-    for permission dialogs, checked before the running markers" ordering).
-  - Session discovery/capture is a much smaller reimplementation of
-    `tmux.rs::discover`/`capture_pane`: this module only manages sessions it
-    created itself, so the process-tree agent-detection and
-    ~/.claude/sessions/<pid>.json per-pid status logic (claude_status.rs) do
-    not apply -- FRIDAY already knows which pane is which agent because it
-    spawned it. Output-activity tracking (the `since_change` staleness
-    window) is reused via `activity_status()` for the same reason
-    `parser.rs` needs it: some agents don't print a recognizable spinner.
+`classify_status()` mirrors agent-overlay's `parser.rs::detect_status` (the
+permission zone is checked before the running markers); `poll()` adds an
+activity-window fallback for agents that print no recognizable spinner.
 """
 
 from __future__ import annotations
 
 import subprocess
 import time
-from dataclasses import dataclass, field
 
 SOCKET = "friday"
 SESSION_PREFIX = "friday-agent-"
@@ -69,12 +59,7 @@ PERMISSION_MARKERS = [
 
 def classify_status(text: str) -> str:
     """"running" | "idle" | "permission", ported from parser.rs::detect_status."""
-    lines = text.splitlines()
-    trimmed_end = 0
-    for i, line in enumerate(lines):
-        if line.strip():
-            trimmed_end = i + 1
-    lines = lines[:trimmed_end]
+    lines = text.rstrip().splitlines()
 
     permission_zone = [line.lower() for line in lines[-12:]]
     for line in permission_zone:
@@ -121,12 +106,6 @@ def new_session_name(label: str = "task") -> str:
 # --- lifecycle ----------------------------------------------------------------
 
 
-@dataclass
-class AgentSession:
-    session: str
-    activity: dict = field(default_factory=dict)  # {"hash": int, "since": float}
-
-
 def spawn(command: list[str], cwd: str, label: str = "task") -> str:
     """Start `command` in a new detached session on the friday socket.
 
@@ -159,16 +138,6 @@ def capture(session: str, lines: int = 60) -> str:
     if result.returncode != 0:
         raise RuntimeError(f"capture-pane failed for {session!r}: {result.stderr.strip()}")
     return result.stdout
-
-
-def send_keys(session: str, text: str, enter: bool = True) -> None:
-    """Write `text` into the session's pane, as a human typing would."""
-    _require_owned(session)
-    args = ["send-keys", "-t", session, "-l", text] if text else ["send-keys", "-t", session]
-    if _tmux(args).returncode != 0:
-        raise RuntimeError(f"send-keys failed for {session!r}")
-    if enter:
-        send_key(session, "Enter")
 
 
 def send_key(session: str, key: str) -> None:
@@ -213,14 +182,10 @@ def poll(session: str, lines: int = 60) -> dict:
     if status == "idle" and since_change < ACTIVITY_WINDOW_SECS:
         status = "running"
 
-    lines = text.splitlines()
-    trimmed_end = 0
-    for i, line in enumerate(lines):
-        if line.strip():
-            trimmed_end = i + 1
+    lines = text.rstrip().splitlines()
     return {
         "session": session,
         "status": status,
         "since_change_secs": round(since_change, 1),
-        "tail": lines[:trimmed_end][-8:],
+        "tail": lines[-8:],
     }
