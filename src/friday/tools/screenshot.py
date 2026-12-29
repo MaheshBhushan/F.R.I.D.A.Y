@@ -91,6 +91,8 @@ async def screenshot(target: str = "screen") -> list[dict]:
         png = Path(tmp) / "shot.png"
         jpg = Path(tmp) / "shot.jpg"
         backend = await _capture_png(target, png)
+        if backend == "grim":
+            target = "screen"  # grim is always run on the whole desktop
         if await _shrink(png, jpg):
             data, media = jpg.read_bytes(), "image/jpeg"
         else:

@@ -287,7 +287,9 @@ def safe_query(raw: str) -> str:
     if HIGH_ENTROPY_RE.search(raw):
         _reject("refused: query contains a high-entropy token, not a search phrase")
     for token in re.split(r"[\s/]+", raw):
-        name = token.rstrip(",;:!?()[]{}\"'").lstrip("([{\"'")
-        if name and DENIED_NAME_RE.search(name):
+        name = token.rstrip(".,;:!?()[]{}\"'").lstrip("([{\"'")
+        # A file name has a dot, underscore or digit; a plain word such as
+        # "password" is an ordinary search term.
+        if re.search(r"[._\d]", name) and DENIED_NAME_RE.search(name):
             _reject(f"refused: query mentions a credential-shaped file ({name!r})")
     return raw.strip()

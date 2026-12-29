@@ -51,6 +51,10 @@ def test_tasks_and_requests_stay_in_reasoning(text):
     assert fuzzy_kind(normalize(text)) == (None, None)
 
 
+def test_a_pronoun_is_not_an_agent_name():
+    assert classify("what's it doing", is_final=True).tier is Tier.REASONING
+
+
 def test_is_running_target_is_cleaned():
     kind, match = classify_kind(normalize("is my postgres container still up"))
     assert kind == "is_running"

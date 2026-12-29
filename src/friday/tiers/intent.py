@@ -45,7 +45,8 @@ def normalize(text: str) -> str:
 # --- exact shapes -----------------------------------------------------------
 
 PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
-    ("agent_doing", re.compile(r"^what(?:'s| is)\s+(\S+)\s+doing$")),
+    # Not "what's it doing": a pronoun names no agent.
+    ("agent_doing", re.compile(r"^what(?:'s| is)\s+(?!(?:it|this|that|he|she)\s)(\S+)\s+doing$")),
     ("whats_running", re.compile(r"^what'?s\s+running$")),
     ("whats_happening", re.compile(r"^what'?s\s+happening$")),
     ("in_progress", re.compile(r"^what'?s\s+in\s+progress$")),

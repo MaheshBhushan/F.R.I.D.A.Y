@@ -23,9 +23,11 @@ from typing import Any, Protocol
 
 import httpx
 
+from friday.core.paths import FRIDAY_HOME
+
 GRAPH = "https://graph.microsoft.com/v1.0"
 SCOPES = "offline_access Calendars.Read Mail.Read"
-TOKEN_FILE = Path.home() / ".friday" / "graph_token.json"
+TOKEN_FILE = FRIDAY_HOME / "graph_token.json"
 MAX_DAYS = 14
 MAX_MESSAGES = 10
 MAX_PREVIEW_CHARS = 160

@@ -160,6 +160,11 @@ async def test_scrubbing_happens_before_any_transport_call(monkeypatch):
     assert fake.calls == []  # never reached the network seam
 
 
+@pytest.mark.parametrize("query", ["password manager comparison", "oauth refresh token.", "secret santa ideas"])
+def test_safe_query_allows_ordinary_words(query):
+    assert safe_query(query) == query
+
+
 # --- 4. missing key -----------------------------------------------------------
 
 

@@ -21,6 +21,7 @@ import pytest
 from friday import state as state_mod
 from friday.core.spans import start_turn
 from friday.tiers import state_query
+from friday.tiers.intent import classify_kind, normalize
 from friday.voice import wake as wake_mod
 
 QUESTION_TEXTS = [
@@ -145,6 +146,12 @@ def test_is_running_matches_ss_for_a_real_listener(tmp_path):
     assert result.answerable
     assert "Yes" in result.text
     assert target in result.text
+
+
+def test_a_hyphenated_process_matches_its_spoken_name():
+    snap = {"listening_ports": [{"process": "dev-server", "port": 3000}]}
+    _, match = classify_kind(normalize("is the dev server running"))
+    assert "port 3000" in state_query._fmt_is_running(snap, match).text
 
 
 def test_whats_running_process_counts_match_notable_processes(tmp_path):

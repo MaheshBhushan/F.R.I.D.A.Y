@@ -1093,7 +1093,7 @@ class VoiceLoop:
         `on_text` receives each reply token as it is produced, before speech.
         """
         async with self._text_lock:
-            span = TurnSpan("pending")
+            span = TurnSpan("pending", path=self._spans_path)
             span.mark("speech_started")
             span.mark("stt_final")
             turn = Turn(turn_id=span.turn_id, transcript=transcript)
@@ -1137,7 +1137,7 @@ class VoiceLoop:
         something, and they should not land in the latency records.
         """
         async with self._text_lock:
-            span = TurnSpan("notify")
+            span = TurnSpan("notify", path=self._spans_path)
             turn = Turn(turn_id=span.turn_id, transcript="")
             await self._say_text(text, span, turn)
 

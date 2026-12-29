@@ -181,6 +181,11 @@ def _fmt_in_progress(snap: dict, match: re.Match | None) -> StateAnswer:
     )
 
 
+def _words(name: str) -> str:
+    """`dev-server` and `dev_server` compare equal to a spoken "dev server"."""
+    return re.sub(r"[\W_]+", " ", name.lower()).strip()
+
+
 def _fmt_is_running(snap: dict, match: re.Match | None) -> StateAnswer:
     target = match.group(1).lower() if match else ""
     # "is the dev server running" captures "the dev server"; strip the
@@ -190,9 +195,10 @@ def _fmt_is_running(snap: dict, match: re.Match | None) -> StateAnswer:
     ports = snap.get("listening_ports") or []
     panes = snap.get("tmux_panes") or []
     procs = snap.get("notable_processes") or []
-    port_hit = next((p for p in ports if p["process"] and target in p["process"].lower()), None)
-    pane_hit = next((p for p in panes if target in p["command"].lower()), None)
-    proc_hit = next((p for p in procs if target in p["name"].lower()), None)
+    wanted = _words(target) or target
+    port_hit = next((p for p in ports if p["process"] and wanted in _words(p["process"])), None)
+    pane_hit = next((p for p in panes if wanted in _words(p["command"])), None)
+    proc_hit = next((p for p in procs if wanted in _words(p["name"])), None)
     if port_hit:
         return StateAnswer(
             f"Yes - {port_hit['process']} is listening on port {port_hit['port']}.",
