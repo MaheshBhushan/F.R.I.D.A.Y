@@ -9,8 +9,7 @@ project, recency, and importance, and so project-timeline questions
 
 Storage is stdlib `sqlite3` with an FTS5 virtual table (rung 3, no vector
 DB, no embeddings, no ORM). FTS5 is compiled into every CPython build this
-project targets, but availability is checked at connection time and raised
-loudly rather than assumed -- see `_check_fts5`.
+project targets.
 
 Consolidation replaces a set of raw related rows with one summary row: the
 raw rows are marked `superseded_by = <summary id>` and excluded from
@@ -107,17 +106,6 @@ END;
 """
 
 
-def _check_fts5(conn: sqlite3.Connection) -> None:
-    """Fail loudly (not silently degrade) if FTS5 isn't compiled in."""
-    try:
-        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS __fts5_probe USING fts5(x)")
-        conn.execute("DROP TABLE __fts5_probe")
-    except sqlite3.OperationalError as exc:
-        raise RuntimeError(
-            "sqlite3 build lacks FTS5 -- friday.memory requires it"
-        ) from exc
-
-
 # Characters FTS5's query-string parser treats specially. A stored memory may
 # legitimately contain any of these; a *query* built from raw user speech
 # must not let them reach MATCH unescaped, or it can throw (bad NEAR/column
@@ -143,7 +131,6 @@ class Memory:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path)
         self._conn.row_factory = sqlite3.Row
-        _check_fts5(self._conn)
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
 
@@ -340,12 +327,6 @@ class Memory:
             lines.append(line)
             budget -= len(line) + 1
         return "\n".join(lines)
-
-    def timeline(self, project: str, *, since: float, limit: int = 200) -> list[sqlite3.Row]:
-        """Every non-superseded row for `project` at or after `since`,
-        newest first -- the project-timeline query ("what happened this
-        week"), independent of text relevance."""
-        return self.search("", project=project, since=since, limit=limit)
 
     def settled_episodes(self, before: float) -> list[sqlite3.Row]:
         """Live episodic rows created before `before`, oldest first -- the

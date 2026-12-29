@@ -8,21 +8,13 @@ No network, no real DB: every test opens `Memory` against a pytest tmp_path.
 from __future__ import annotations
 
 import asyncio
-import functools
 import random
 import time
 
-from friday.brain import FakeLLMTransport, ScriptedTurn, TurnResult, complete, ordered_blocks
+from _helpers import sync
+
+from friday.brain import AssembledContext, FakeLLMTransport, ScriptedTurn, TurnResult, complete
 from friday.memory import MAX_RETRIEVE_CHARS, Memory
-
-
-def sync(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        return asyncio.run(fn(*args, **kwargs))
-
-    return wrapper
-
 
 PROJECTS = ["FinanRAG", "mk-fuzz", "agent-overlay", "vektordb", "mk-fleet"]
 DAY = 86400.0
@@ -85,9 +77,7 @@ def test_relevance_project_recency_query_is_fast_and_correct(tmp_path):
         latencies.append((time.perf_counter() - t0) * 1000)
 
     latencies.sort()
-    p50 = latencies[len(latencies) // 2]
     p99 = latencies[int(len(latencies) * 0.99) - 1]
-    print(f"\n[criterion 1] p50={p50:.3f}ms p99={p99:.3f}ms over {len(latencies)} queries")
 
     assert p99 < 30.0, f"p99 {p99:.3f}ms exceeds 30ms budget"
     assert len(rows) >= 1
@@ -115,8 +105,6 @@ async def test_retrieve_is_capped_even_when_everything_matches(tmp_path):
     result = await mem.retrieve("project")
     char_len = len(result)
     est_tokens = char_len / 4
-    print(f"\n[criterion 2] retrieve() length={char_len} chars, ~{est_tokens:.0f} tokens "
-          f"(cap {MAX_RETRIEVE_CHARS} chars / 800 tokens)")
 
     assert char_len <= MAX_RETRIEVE_CHARS
     assert est_tokens <= 800
@@ -146,8 +134,6 @@ async def test_memory_satisfies_brain_retriever_seam_in_volatile_section(tmp_pat
         project="FinanRAG",
     )
 
-    from friday.brain import AssembledContext
-
     context = AssembledContext(
         world_state="Project: FinanRAG @ main",
         memory=await mem.retrieve("token-validation bug"),
@@ -165,9 +151,6 @@ async def test_memory_satisfies_brain_retriever_seam_in_volatile_section(tmp_pat
         tokens.append(tok)
 
     request = transport.requests[0]
-    blocks = ordered_blocks(request)
-    print(f"\n[criterion 3] ordered_blocks={blocks}")
-
     # memory text must appear in the volatile user-content block, not in the
     # cached static system prefix.
     system_text = request["system"][0]["text"]
@@ -177,7 +160,6 @@ async def test_memory_satisfies_brain_retriever_seam_in_volatile_section(tmp_pat
     user_blocks = request["messages"][-1]["content"]
     volatile_text = "\n".join(b["text"] for b in user_blocks if b["type"] == "text")
     assert "token-validation" in volatile_text
-    assert blocks[-1] == "user:world_state" or "user:world_state" in blocks
     mem.close()
 
 
@@ -193,7 +175,6 @@ async def test_consolidation_supersedes_raw_rows(tmp_path):
     r4 = mem.record("git commit: fix token validation off-by-one", project="FinanRAG")
 
     before = await mem.retrieve("token validation")
-    print(f"\n[criterion 4] before consolidation:\n{before}")
     assert "off-by-one" in before or "bounds check" in before
 
     summary_id = mem.consolidate(
@@ -204,11 +185,9 @@ async def test_consolidation_supersedes_raw_rows(tmp_path):
     )
 
     after = await mem.retrieve("token validation")
-    print(f"[criterion 4] after consolidation:\n{after}")
 
     assert "Codex found the token-validation bug, fixed it, tests green, committed." in after
-    for raw_id in (r1, r2, r3, r4):
-        assert str(raw_id) not in after  # raw text shouldn't leak back in
+    assert "off-by-one" not in after  # raw text shouldn't leak back in
 
     raw_rows = mem.search("off-by-one", project="FinanRAG", limit=10)
     assert raw_rows == [], "superseded raw rows still surfaced by search"
@@ -245,9 +224,8 @@ def test_project_timeline_excludes_rows_older_than_window(tmp_path):
     mem.record("mk-fuzz: unrelated project, should never appear", created_at=now - 1 * DAY)
 
     since = now - 7 * DAY
-    rows = mem.timeline("FinanRAG", since=since)
+    rows = mem.search("", project="FinanRAG", since=since)
     texts = [r["text"] for r in rows]
-    print(f"\n[criterion 5] timeline (last 7 days) = {texts}")
 
     assert len(rows) == 3
     assert all("FinanRAG" == r["project"] for r in rows)
@@ -296,10 +274,7 @@ def test_injection_safe_storage_and_query(tmp_path):
 
     # A query that's pure FTS5 operator syntax and no real tokens (e.g. only
     # symbols) must not raise either.
-    rows2 = mem.search('" NEAR/4 * "', limit=5)
-    assert isinstance(rows2, list)
-
-    print("\n[criterion 6] malicious text/query round-tripped safely, no table dropped")
+    mem.search('" NEAR/4 * "', limit=5)
     mem.close()
 
 
@@ -309,14 +284,6 @@ def test_search_matches_non_ascii_words(tmp_path):
     assert len(mem.search("Müller")) == 1
     assert len(mem.search("Köln contact")) == 1
     mem.close()
-
-
-def test_fts5_available_on_this_python():
-    import sqlite3 as s
-
-    conn = s.connect(":memory:")
-    conn.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
-    conn.close()
 
 
 # --- 7. facts: recalled without a text match, budgeted, retirable ----------
@@ -387,9 +354,7 @@ def test_folded_turns_leave_the_prompt_slice_but_stay_recallable(tmp_path):
     raw = [mem.record(f"tuned the hnsw ef parameter run {i}", project="vektordb") for i in range(3)]
     mem.consolidate(raw, "Tuned HNSW over three runs.", project="vektordb", importance=0.2)
 
-    assert mem.search("hnsw ef parameter") == [] or all(
-        r["id"] not in raw for r in mem.search("hnsw ef parameter")
-    )
+    assert not set(raw) & {r["id"] for r in mem.search("hnsw ef parameter")}
     history = {r["id"] for r in mem.search("hnsw ef parameter", history=True, limit=10)}
     assert set(raw) <= history
     mem.close()

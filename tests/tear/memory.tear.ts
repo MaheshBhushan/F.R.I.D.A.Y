@@ -33,7 +33,7 @@ type Act =
   | { op: "forget"; id: number; note: string | null }
   | { op: "consolidate"; summary: string };
 type Row = { id: number; kind: string; project: string; text: string; superseded_by: number | null };
-interface Snap { rows: Row[]; facts: number[] }
+interface Snap { rows: Row[] }
 interface State { t: number }
 
 const TEXTS = ["likes tea", "uses vim", "lives in Cham"];

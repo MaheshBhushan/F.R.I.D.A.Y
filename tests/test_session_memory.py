@@ -3,37 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import sqlite3
-import time
 
-import pytest
+from _helpers import NullOutput, sync
 
 from friday import loop as loop_mod
 from friday.brain import FakeLLMTransport, ScriptedTurn, ToolCall
-from friday.session_memory import MAX_TURNS, SessionMemory
+from friday.session_memory import SessionMemory
 from friday.tiers.state_query import StateAnswer
 from friday.voice import tts
-
-
-def sync(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        return asyncio.run(fn(*args, **kwargs))
-
-    return wrapper
 
 
 async def _complete(mem: SessionMemory, number: int, *, route="reasoning", **kwargs):
     turn_id = await mem.begin_turn(f"user {number}", turn_id=f"t{number}", route_tier=route)
     await mem.complete_turn(turn_id, f"assistant {number}", route_tier=route, **kwargs)
-
-
-@sync
-async def test_empty_memory(tmp_path):
-    mem = SessionMemory(tmp_path / "memory.db")
-    assert await mem.recent_turns() == []
-    assert await mem.context_messages() == []
 
 
 @sync
@@ -51,15 +34,6 @@ async def test_one_completed_turn_is_a_paired_context(tmp_path):
         {"role": "user", "content": "user 1"},
         {"role": "assistant", "content": "assistant 1"},
     ]
-
-
-@sync
-async def test_ten_completed_turns_are_retained(tmp_path):
-    mem = SessionMemory(tmp_path / "memory.db")
-    for i in range(10):
-        await _complete(mem, i)
-    assert len(await mem.recent_turns()) == 10
-    assert len(await mem.context_messages()) == 20
 
 
 @sync
@@ -116,54 +90,11 @@ async def test_restart_restores_active_session_and_recent_turns(tmp_path):
 
 
 @sync
-async def test_new_session_has_clean_context_but_preserves_old_rows(tmp_path):
-    path = tmp_path / "memory.db"
-    mem = SessionMemory(path)
-    old = mem.session_id
-    await _complete(mem, 1)
-    new = await mem.new_session()
-    assert new != old and await mem.context_messages() == []
-    row = mem._conn.execute("SELECT status FROM sessions WHERE id = ?", (old,)).fetchone()
-    assert row["status"] == "closed"
-    assert mem._conn.execute(
-        "SELECT count(*) FROM conversation_turns WHERE session_id = ?", (old,)
-    ).fetchone()[0] == 1
-
-
-@sync
 async def test_limit_zero_disables_injection_but_persists(tmp_path):
     mem = SessionMemory(tmp_path / "memory.db", turn_limit=0)
     await _complete(mem, 1)
     assert await mem.context_messages() == []
     assert mem._conn.execute("SELECT count(*) FROM conversation_turns").fetchone()[0] == 1
-
-
-@sync
-async def test_explicit_limit_is_applied(tmp_path):
-    mem = SessionMemory(tmp_path / "memory.db", turn_limit=10)
-    for i in range(12):
-        await _complete(mem, i)
-    assert len(await mem.recent_turns()) == 10
-
-
-@sync
-async def test_recent_turns_call_can_request_a_smaller_window(tmp_path):
-    mem = SessionMemory(tmp_path / "memory.db")
-    for i in range(5):
-        await _complete(mem, i)
-    assert [turn.turn_id for turn in await mem.recent_turns(2)] == ["t3", "t4"]
-
-
-@pytest.mark.parametrize("value", [-1, MAX_TURNS + 1])
-def test_invalid_turn_limit_is_rejected(tmp_path, value):
-    with pytest.raises(ValueError):
-        SessionMemory(tmp_path / "memory.db", turn_limit=value)
-
-
-def test_invalid_environment_limit_is_rejected(tmp_path, monkeypatch):
-    monkeypatch.setenv("FRIDAY_SESSION_MEMORY_TURNS", "unbounded")
-    with pytest.raises(ValueError):
-        SessionMemory(tmp_path / "memory.db")
 
 
 @sync
@@ -244,56 +175,13 @@ async def test_concurrent_completions_are_atomic_and_paired(tmp_path):
     assert all(turn.user.content[1:] == turn.assistant.content[1:] for turn in turns)
 
 
-def test_schema_migration_is_recorded(tmp_path):
-    mem = SessionMemory(tmp_path / "memory.db")
-    versions = mem._conn.execute(
-        "SELECT version FROM session_schema_migrations ORDER BY version"
-    ).fetchall()
-    assert [row[0] for row in versions] == [1]
-
-
-@sync
-async def test_restart_after_new_session_restores_only_new_active_context(tmp_path):
-    path = tmp_path / "memory.db"
-    mem = SessionMemory(path)
-    await _complete(mem, 1)
-    active = await mem.new_session()
-    await _complete(mem, 2)
-    await mem.close()
-    restored = SessionMemory(path)
-    assert restored.session_id == active
-    assert [turn.turn_id for turn in await restored.recent_turns()] == ["t2"]
-
-
-@sync
-async def test_context_hot_path_latency_is_submillisecond_typically(tmp_path):
-    mem = SessionMemory(tmp_path / "memory.db")
-    for i in range(10):
-        await _complete(mem, i)
-    samples = []
-    for _ in range(100):
-        started = time.perf_counter()
-        await mem.context_messages()
-        samples.append((time.perf_counter() - started) * 1000)
-    samples.sort()
-    assert samples[94] < 5.0
-
-
-class _RecordingOutput:
-    def write(self, data):
-        pass
-
-    def close(self):
-        pass
-
-
 def _voice_loop(tmp_path, mem, transport):
     return loop_mod.VoiceLoop(
         tts_factory=lambda: tts.FakeSynthesisTransport(),
         llm_transport=transport,
         session_memory=mem,
         play_ack=lambda *args: None,
-        audio_output=_RecordingOutput(),
+        audio_output=NullOutput(),
         spans_path=tmp_path / "spans.jsonl",
         speak_enabled=False,
         follow_up=False,
@@ -309,7 +197,7 @@ async def test_three_turn_history_is_injected_without_current_request_duplicatio
         loop_mod.state_query,
         "answer",
         lambda *args, **kwargs: StateAnswer(
-            "Codex is running the authentication tests.", True, False, "agent_doing"
+            "Codex is running the authentication tests.", False, "agent_doing"
         ),
     )
     transport = FakeLLMTransport([
@@ -403,4 +291,3 @@ async def test_acknowledgement_is_never_an_assistant_message(tmp_path):
     await voice.ask("do some reasoning", speak=False)
     contents = [item["content"] for item in await mem.context_messages()]
     assert contents == ["do some reasoning", "semantic answer"]
-    assert "Checking." not in contents

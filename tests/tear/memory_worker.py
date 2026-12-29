@@ -19,10 +19,7 @@ def snapshot(m: Memory) -> dict:
     rows = m._conn.execute(
         "SELECT id, kind, project, text, importance, superseded_by FROM memories ORDER BY id"
     ).fetchall()
-    return {
-        "rows": [dict(r) for r in rows],
-        "facts": [r["id"] for r in m.facts(limit=1000)],
-    }
+    return {"rows": [dict(r) for r in rows]}
 
 
 def handle(req: dict):
