@@ -24,6 +24,7 @@ from typing import Any, Protocol
 import httpx
 
 from friday.core.paths import FRIDAY_HOME
+from friday.tools.sanitize import clip
 
 GRAPH = "https://graph.microsoft.com/v1.0"
 SCOPES = "offline_access Calendars.Read Mail.Read"
@@ -31,7 +32,6 @@ TOKEN_FILE = FRIDAY_HOME / "graph_token.json"
 MAX_DAYS = 14
 MAX_MESSAGES = 10
 MAX_PREVIEW_CHARS = 160
-MAX_OUTPUT_CHARS = 4000
 
 CALENDAR_SPEC = {
     "name": "read_outlook_calendar",
@@ -140,10 +140,6 @@ async def login(transport: GraphTransport, path: Path = TOKEN_FILE, out=sys.stdo
     raise RuntimeError("sign-in timed out")
 
 
-def _clip(text: str) -> str:
-    return text if len(text) <= MAX_OUTPUT_CHARS else text[:MAX_OUTPUT_CHARS] + "\n...[clipped]"
-
-
 def _one_line(text: str | None, limit: int = 200) -> str:
     text = " ".join((text or "").split())
     return text if len(text) <= limit else text[:limit] + "..."
@@ -176,7 +172,7 @@ async def read_outlook_calendar(days: int = 1, *, transport: GraphTransport | No
         organizer = _one_line(((e.get("organizer") or {}).get("emailAddress") or {}).get("name"), 80)
         lines.append(f"- {when}: {_one_line(e.get('subject'), 120) or '(no subject)'}"
                      + (f" @ {place}" if place else "") + (f" (organizer {organizer})" if organizer else ""))
-    return _clip("\n".join(lines) if lines else f"[no events in the next {days} day(s)]")
+    return clip("\n".join(lines) if lines else f"[no events in the next {days} day(s)]")
 
 
 async def read_outlook_mail(count: int = 5, unread_only: bool = False, *,
@@ -197,7 +193,7 @@ async def read_outlook_mail(count: int = 5, unread_only: bool = False, *,
         lines.append(f"- {m.get('receivedDateTime', '')[:16].replace('T', ' ')} UTC from {who}{flag}: "
                      f"{_one_line(m.get('subject'), 120) or '(no subject)'}\n"
                      f"  {_one_line(m.get('bodyPreview'), MAX_PREVIEW_CHARS)}")
-    return _clip("\n".join(lines) if lines else "[no matching messages]")
+    return clip("\n".join(lines) if lines else "[no matching messages]")
 
 
 if __name__ == "__main__":

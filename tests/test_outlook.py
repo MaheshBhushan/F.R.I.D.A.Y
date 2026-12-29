@@ -5,7 +5,6 @@ and the Microsoft identity platform are replaced by a fake transport."""
 from __future__ import annotations
 
 import asyncio
-import functools
 import io
 import json
 import stat
@@ -13,17 +12,10 @@ import time
 from datetime import UTC, datetime
 
 import pytest
+from _helpers import sync
 
 from friday.permissions import Risk, risk_of
 from friday.tools import TAINT_SOURCES, TOOL_SPECS, TOOLS, execute, outlook
-
-
-def sync(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        return asyncio.run(fn(*args, **kwargs))
-
-    return wrapper
 
 
 class FakeGraph:

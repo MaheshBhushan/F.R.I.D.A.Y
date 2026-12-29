@@ -1,10 +1,9 @@
 """Screen capture for vision turns: "what am I looking at?"
 
-`focused_window` in `state.py` is permanently None on KDE Wayland -- there is
-no cheap focus query -- so the honest way to answer questions about the
-screen is to look at it. This tool captures the display and hands the model
-an image content block inside the tool_result, which the Messages API
-accepts alongside text.
+There is no cheap focus query, so the way to answer questions about the screen
+is to look at it. This tool captures the display and hands the model an image
+content block inside the tool_result, which the Messages API accepts alongside
+text.
 
 Backends, in order: `spectacle` (KDE; the only one that works under KWin
 Wayland, which does not expose wlr-screencopy), then `grim` (wlroots
@@ -53,15 +52,19 @@ async def _run(argv: list[str], timeout: float = CAPTURE_TIMEOUT) -> int:
 
 async def _capture_png(target: str, out: Path) -> str:
     """Write a PNG of `target` to `out`; return the backend name used."""
-    if shutil.which("spectacle"):
-        mode = {"screen": "-f", "monitor": "-m", "window": "-a"}[target]
-        code = await _run(["spectacle", "-b", "-n", mode, "-o", str(out)])
-        if code == 0 and out.exists() and out.stat().st_size > 0:
-            return "spectacle"
-    if shutil.which("grim"):
-        code = await _run(["grim", str(out)])
-        if code == 0 and out.exists() and out.stat().st_size > 0:
-            return "grim"
+    # argv is built lazily: the spectacle mode lookup must not run when it is absent.
+    backends = {
+        "spectacle": lambda: [
+            "spectacle", "-b", "-n",
+            {"screen": "-f", "monitor": "-m", "window": "-a"}[target], "-o", str(out),
+        ],
+        "grim": lambda: ["grim", str(out)],
+    }
+    for name, argv in backends.items():
+        if shutil.which(name):
+            code = await _run(argv())
+            if code == 0 and out.exists() and out.stat().st_size > 0:
+                return name
     raise RuntimeError("no working screenshot backend (need spectacle or grim)")
 
 

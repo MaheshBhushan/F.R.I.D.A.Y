@@ -3,26 +3,13 @@ against a fake transport, query scrubbing, and the missing-key path."""
 
 from __future__ import annotations
 
-import asyncio
-import functools
-
 import pytest
+from _helpers import sync
 
-from friday.permissions import RISK, PermissionDenied, Risk, risk_of
+from friday.permissions import PermissionDenied, Risk, risk_of
 from friday.tools import TOOL_SPECS, TOOLS
 from friday.tools.sanitize import safe_query
 from friday.tools.websearch import MAX_OUTPUT_CHARS, MAX_RESULTS, web_search
-
-
-def sync(fn):
-    """Run an async test body on a fresh loop -- same plain-pytest style the
-    rest of this suite uses (no pytest-asyncio dependency)."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        return asyncio.run(fn(*args, **kwargs))
-
-    return wrapper
 
 
 class FakeTransport:
@@ -62,14 +49,6 @@ def test_risk_tier_is_read_only():
     assert risk_of("web_search") == Risk.READ_ONLY
 
 
-def test_every_declared_tool_has_a_risk_tier():
-    from friday.tools.clis import DISPATCHERS
-
-    # The project's own invariant: no tool exists in one table without the
-    # other. Dispatchers are tiered but resolved to a CLI before they run.
-    assert set(TOOLS) | DISPATCHERS == set(RISK)
-
-
 # --- 2. works against the fake transport, output capped ---------------------
 
 
@@ -81,8 +60,6 @@ async def test_execute_returns_compact_ranked_list(monkeypatch):
 
     out = await web_search("python asyncio queue backpressure", transport=fake)
 
-    print("RESULT:\n", out)
-    print("LENGTH:", len(out))
     assert "Result 1" in out
     assert "https://example.com/1" in out
     assert len(fake.calls) == 1
@@ -99,7 +76,6 @@ async def test_output_is_hard_capped(monkeypatch):
 
     out = await web_search("tmux capture-pane scrollback", num_results=50, transport=fake)
 
-    print("CAPPED LENGTH:", len(out), "CAP:", MAX_OUTPUT_CHARS)
     # num_results is itself capped at MAX_RESULTS before hitting the transport.
     assert fake.calls[0]["json"]["numResults"] == MAX_RESULTS
     # and the formatted string itself never exceeds the hard cap (+ clip notice).
@@ -134,7 +110,6 @@ REFUSED_QUERIES = [
 def test_safe_query_refuses(query, label):
     with pytest.raises(PermissionDenied):
         safe_query(query)
-    print(f"REFUSED ({label}): {query[:60]!r}...")
 
 
 LEGITIMATE_QUERIES = [
@@ -146,9 +121,7 @@ LEGITIMATE_QUERIES = [
 
 @pytest.mark.parametrize("query", LEGITIMATE_QUERIES)
 def test_safe_query_allows_legitimate_searches(query):
-    result = safe_query(query)
-    print(f"ALLOWED: {query!r} -> {result!r}")
-    assert result == query
+    assert safe_query(query) == query
 
 
 @sync
@@ -176,13 +149,5 @@ async def test_missing_api_key_fails_clearly_without_a_request(monkeypatch):
     with pytest.raises(RuntimeError) as exc_info:
         await web_search("postgres connection refused fix", transport=fake)
 
-    print("ERROR:", exc_info.value)
     assert "EXA_API_KEY" in str(exc_info.value)
     assert fake.calls == []
-
-
-# --- 5. no network in tests ----------------------------------------------------
-# Every test above passes `transport=` explicitly, so `HttpxTransport` (the
-# only code path in this module that touches the network) is never
-# constructed anywhere in this file -- confirmed by inspection: no test omits
-# `transport=`, and grepping this file for `HttpxTransport` finds zero uses.

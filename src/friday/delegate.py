@@ -22,9 +22,11 @@ Checkouts come from `~/.friday/projects.toml`:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import re
+import time
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -239,8 +241,6 @@ def clear_trust_prompt(session: str, *, attempts: int = 16) -> None:
     "exit". The pane is blank for a moment after spawn, so three quiet reads
     in a row end the wait. Blocking; call it from a thread.
     """
-    import time
-
     quiet = 0
     for _ in range(attempts):
         with contextlib.suppress(Exception):
@@ -271,9 +271,6 @@ async def wait_settled(session: str, *, interval: float = 5.0, limit: float = 18
     `FRIDAY_DELEGATE_SAFE=1` mode prompts are the user's to answer, so the
     wait ends on the first one and the summary says it is waiting.
     """
-    import asyncio
-    import time
-
     started = time.monotonic()
     result = await asyncio.to_thread(agents.poll, session)
     dismissed: str | None = None

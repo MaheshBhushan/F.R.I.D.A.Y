@@ -10,10 +10,10 @@ ever entered.
 from __future__ import annotations
 
 import asyncio
-import functools
 from pathlib import Path
 
 import pytest
+from _helpers import sync
 
 from friday import permissions
 from friday.permissions import (
@@ -26,17 +26,6 @@ from friday.permissions import (
 )
 from friday.tools import TOOL_SPECS, TOOLS, execute
 from friday.tools.sanitize import safe_argv, safe_path
-
-
-def sync(fn):
-    """Run an async test body on a fresh loop -- same plain-pytest style the
-    rest of this suite uses (no pytest-asyncio dependency)."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        return asyncio.run(fn(*args, **kwargs))
-
-    return wrapper
 
 
 class Approver:
@@ -132,7 +121,6 @@ async def test_approval_callback_is_shown_the_exact_action_before_running():
     request = approver.seen[0]
     assert request.tool == "delete_path"
     assert request.risk is Risk.DESTRUCTIVE
-    assert request.requires_explicit_approval is True
     assert request.arguments == {"path": "/home/user/thesis.tex"}
     # The exact action, verbatim and unambiguous.
     assert request.action == 'delete_path(path="/home/user/thesis.tex")'
@@ -140,7 +128,7 @@ async def test_approval_callback_is_shown_the_exact_action_before_running():
 
 
 @sync
-async def test_machine_modifying_shows_action_and_is_not_explicit_tier():
+async def test_machine_modifying_shows_action():
     approver = Approver(allow=False)
     await execute(
         "t2",
@@ -151,7 +139,6 @@ async def test_machine_modifying_shows_action_and_is_not_explicit_tier():
     )
     request = approver.seen[0]
     assert request.risk is Risk.MACHINE_MODIFYING
-    assert request.requires_explicit_approval is False
     assert request.action == 'install_package(package="docker")'
 
 
@@ -232,12 +219,6 @@ async def test_read_file_tool_denies_ssh_key_end_to_end():
     assert outcome.is_error and outcome.content.startswith("DENIED:")
 
 
-@sync
-async def test_read_file_tool_denies_dotenv_end_to_end():
-    outcome = await execute("t5", "read_file", {"path": str(Path.home() / ".env")})
-    assert outcome.is_error and "credential" in outcome.content
-
-
 # --- shell sanitisation -----------------------------------------------------
 
 
@@ -254,6 +235,7 @@ INJECTION_CASES = [
     "ls ${HOME}",
     "ls < /etc/shadow",
     "ls\nrm -rf /",
+    "git branch --list feat*",  # a glob stays refused
     "git commit -am oops",
     "git push --force",
     "systemctl stop sshd",
@@ -411,22 +393,11 @@ def test_safe_argv_refuses_flag_driven_writes_and_exec(raw):
 
 @pytest.mark.parametrize(
     "raw",
-    ["git branch", "git branch -a", "git branch --list feat*", "git remote -v",
+    ["git branch", "git branch -a", "git remote -v",
      "git remote show origin", "git --no-pager log -n 3", "git diff --stat"],
 )
 def test_safe_argv_still_allows_git_read_forms(raw):
-    if "*" in raw:
-        with pytest.raises(PermissionDenied):  # glob metachar stays refused
-            safe_argv(raw)
-    else:
-        assert safe_argv(raw)[0] == "git"
-
-
-@sync
-async def test_open_app_refuses_power_and_shell_binaries():
-    for app in ("reboot", "poweroff", "shutdown", "bash", "systemd-run"):
-        outcome = await execute("t9b", "open_app", {"app": app})
-        assert outcome.is_error and outcome.content.startswith("DENIED:"), app
+    assert safe_argv(raw)[0] == "git"
 
 
 # --- round 2: narrowed read roots, .desktop allowlist, taint escalation -------

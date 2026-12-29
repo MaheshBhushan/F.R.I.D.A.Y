@@ -1,13 +1,6 @@
 """Exa web search: the first tool that sends data to a third party.
 
-Exa's `/search` endpoint, verified against Exa's public API reference
-(docs.exa.ai/reference/search, checked 2026-08-22):
-  - request:  POST https://api.exa.ai/search, header `x-api-key: <key>`,
-              JSON body `{"query": str, "numResults": int, "contents": {"text": true}}`
-  - response: `{"requestId": ..., "results": [{"title", "url", "id", "text", ...}]}`
-
-Fields relied on here: request `query`, `numResults`, `contents.text`;
-response `results[].title`, `results[].url`, `results[].text`.
+Exa's `/search` endpoint: https://docs.exa.ai/reference/search
 
 Because this is the only tool that leaves the machine, `safe_query()` in
 `friday.tools.sanitize` refuses anything that looks like a credential or a
@@ -24,7 +17,7 @@ from typing import Any, Optional, Protocol
 
 import httpx
 
-from friday.tools.sanitize import safe_query
+from friday.tools.sanitize import clip, safe_query
 
 EXA_URL = "https://api.exa.ai/search"
 DEFAULT_NUM_RESULTS = 5
@@ -34,15 +27,10 @@ MAX_OUTPUT_CHARS = 1500
 
 
 class HTTPTransport(Protocol):
-    """Minimal async HTTP POST seam, implemented by HttpxTransport (real)
-    and a fake in tests. Injected, never branched on internally."""
-
     async def post(self, url: str, *, headers: dict, json: dict) -> Any: ...
 
 
 class HttpxTransport:
-    """Real transport: one POST via httpx.AsyncClient."""
-
     async def post(self, url: str, *, headers: dict, json: dict) -> Any:
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.post(url, headers=headers, json=json)
@@ -71,10 +59,7 @@ def _format_results(payload: dict, num_results: int) -> str:
         if len(text) > MAX_SNIPPET_CHARS:
             text = text[:MAX_SNIPPET_CHARS] + "..."
         lines.append(f"{i}. {title} - {url}\n   {text}")
-    out = "\n".join(lines)
-    if len(out) > MAX_OUTPUT_CHARS:
-        out = out[:MAX_OUTPUT_CHARS] + f"\n...[clipped, {len(out)} chars total]"
-    return out
+    return clip("\n".join(lines), MAX_OUTPUT_CHARS)
 
 
 async def web_search(

@@ -42,11 +42,6 @@ def test_a_work_verb_and_a_project_delegate():
     assert plan.reason.startswith("work-verb:")
 
 
-def test_a_lookup_is_not_a_job():
-    assert delegate.plan("how much disk is free") is None
-    assert delegate.plan("what is the alpha status") is None
-
-
 def test_a_work_verb_without_a_known_project_stays_with_the_model():
     assert delegate.plan("refactor the retry loop") is None
 

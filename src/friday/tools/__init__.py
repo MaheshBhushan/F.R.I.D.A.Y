@@ -25,7 +25,7 @@ from typing import Awaitable, Callable, Optional
 from friday import agents as coding_agents
 from friday.core.shell import login_shell
 from friday.permissions import RISK, ApprovalCallback, PermissionDenied, Risk, authorize
-from friday.tools.sanitize import safe_argv, safe_path
+from friday.tools.sanitize import clip, safe_argv, safe_path
 # Imported as a module, not `from ... import screenshot`: the function
 # would shadow the `friday.tools.screenshot` submodule attribute.
 from friday.tools import screenshot as _screenshot
@@ -46,14 +46,7 @@ EXFIL_SINKS = frozenset({"web_search", "screenshot", "run_command"})
 
 _UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,128}$")
 
-MAX_OUTPUT_CHARS = 4000
 COMMAND_TIMEOUT = 5.0
-
-
-def _clip(text: str) -> str:
-    if len(text) <= MAX_OUTPUT_CHARS:
-        return text
-    return text[:MAX_OUTPUT_CHARS] + f"\n...[clipped, {len(text)} chars total]"
 
 
 async def _run(argv: list[str], timeout: float = COMMAND_TIMEOUT) -> str:
@@ -72,7 +65,7 @@ async def _run(argv: list[str], timeout: float = COMMAND_TIMEOUT) -> str:
     except TimeoutError:
         proc.kill()
         return f"[timed out after {timeout}s]"
-    return _clip(out.decode(errors="replace"))
+    return clip(out.decode(errors="replace"))
 
 
 # --- tool implementations ----------------------------------------------------
@@ -90,7 +83,7 @@ async def read_file(path: str, max_lines: int = 200) -> str:
                 lines.append(f"...[truncated at {max_lines} lines]")
                 break
             lines.append(line.rstrip("\n"))
-    return _clip("\n".join(lines))
+    return clip("\n".join(lines))
 
 
 async def list_processes(name: Optional[str] = None) -> str:
@@ -98,10 +91,10 @@ async def list_processes(name: Optional[str] = None) -> str:
     argv = ["ps", "-eo", "pid,pcpu,pmem,etime,comm,args", "--sort=-pcpu"]
     out = await _run(argv)
     if not name:
-        return _clip("\n".join(out.splitlines()[:40]))
+        return clip("\n".join(out.splitlines()[:40]))
     header, *rows = out.splitlines()
     hits = [r for r in rows if name.lower() in r.lower()]
-    return _clip("\n".join([header, *hits[:40]]))
+    return clip("\n".join([header, *hits[:40]]))
 
 
 async def read_log(unit: Optional[str] = None, lines: int = 50) -> str:
@@ -154,7 +147,7 @@ async def run_command(command: str, cwd: Optional[str] = None, timeout: int = RU
             raise
         return f"[timed out after {timeout}s and was killed]"
     text = out.decode("utf-8", "replace").strip()
-    return _clip(f"exit {proc.returncode}\n{text}" if text else f"exit {proc.returncode}")
+    return clip(f"exit {proc.returncode}\n{text}" if text else f"exit {proc.returncode}")
 
 
 # open_app auto-executes (SAFE_REVERSIBLE), so it launches only programs that
@@ -275,7 +268,7 @@ async def delegate_coding_agent(command: str, cwd: str, label: str = "task") -> 
 async def check_agent_status(session: str) -> str:
     """READ_ONLY. Capture a friday-owned agent session's pane and classify it."""
     result = await asyncio.to_thread(coding_agents.poll, session)
-    return _clip(
+    return clip(
         f"session={result['session']} status={result['status']} "
         f"since_change={result['since_change_secs']}s\n" + "\n".join(result["tail"])
     )

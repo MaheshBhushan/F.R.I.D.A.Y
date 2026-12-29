@@ -293,3 +293,9 @@ def safe_query(raw: str) -> str:
         if re.search(r"[._\d]", name) and DENIED_NAME_RE.search(name):
             _reject(f"refused: query mentions a credential-shaped file ({name!r})")
     return raw.strip()
+
+
+def clip(text: str, limit: int = 4000) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...[clipped, {len(text)} chars total]"

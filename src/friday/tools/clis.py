@@ -46,13 +46,13 @@ from typing import Awaitable, Callable
 
 from friday.core import events
 from friday.core.paths import FRIDAY_HOME
-from friday.permissions import Risk
+from friday.permissions import PermissionDenied, Risk
+from friday.tools.sanitize import clip
 
 CONFIG_PATH = Path(os.environ.get("FRIDAY_CLIS", FRIDAY_HOME / "clis.toml"))
 DEFAULT_TIMEOUT = 30.0
 MAX_ARGS = 32
 MAX_ARG_CHARS = 2000
-MAX_OUTPUT_CHARS = 4000
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$")
 _RISKS = {r.value: r for r in (Risk.READ_ONLY, Risk.SAFE_REVERSIBLE, Risk.MACHINE_MODIFYING)}
 # bun scripts start with `#!/usr/bin/env bun`; a systemd service's PATH has
@@ -71,9 +71,8 @@ class Cli:
     sends: tuple[tuple[str, ...], ...] = ()
     deny: frozenset[str] = field(default_factory=frozenset)
     timeout: float = DEFAULT_TIMEOUT
-    # Found by `scan_clis` rather than written by hand. Generated CLIs share one
-    # `cli_run` spec instead of one spec each: 74 specs were ~13k tokens on
-    # every reasoning turn.
+    # Found by `scan_clis`. Generated CLIs share one `cli_run` spec instead of
+    # one spec each, to keep the per-turn tool list small.
     generated: bool = False
 
     @property
@@ -205,9 +204,7 @@ OTHER_HINT_CHARS = 70
 # Words a request uses for a tool that its own `--help` never prints. A scan
 # can only learn what a program says about itself; "how much disk is free on
 # the other box" says disk, not `fleet`. Keyed by CLI name, matched as
-# vocabulary in `hints` and `search`.
-# Words are matched after stopword filtering, so "file" and two-letter words
-# would never fire. Past-work questions go to `recall_history`, not a CLI.
+# vocabulary in `hints` and `search`, after `_tokens()` filtering.
 TRIGGERS: dict[str, tuple[str, ...]] = {
     "fleet": ("disk", "space", "cpu", "ram", "memory", "uptime", "reboot", "ssh",
               "remote", "host", "gpu", "machine", "server", "process", "screenshot"),
@@ -389,8 +386,6 @@ def resolve(tool: str, arguments: dict) -> tuple[str, dict]:
     programs ignore `--help` and simply run, so reading usage is gated exactly
     like running the program.
     """
-    from friday.permissions import PermissionDenied
-
     cli = find(str(arguments.get("name", "")))
     if cli is None:
         raise PermissionDenied(f"no CLI named {arguments.get('name')!r}; try cli_search")
@@ -440,8 +435,6 @@ def spec(cli: Cli) -> dict:
 
 
 def check_args(cli: Cli, args: object) -> list[str]:
-    from friday.permissions import PermissionDenied
-
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise PermissionDenied("args must be a list of strings")
     if not args:
@@ -458,12 +451,6 @@ def check_args(cli: Cli, args: object) -> list[str]:
             "long-running or costly); the user can run it in a terminal"
         )
     return args
-
-
-def _clip(text: str) -> str:
-    if len(text) <= MAX_OUTPUT_CHARS:
-        return text
-    return text[:MAX_OUTPUT_CHARS] + f"\n...[clipped, {len(text)} chars total]"
 
 
 def _scope_prefix() -> list[str]:
@@ -496,7 +483,7 @@ async def run(cli: Cli, args: list[str]) -> str:
     except asyncio.CancelledError:
         await _kill(proc)
         raise
-    text = _clip(out.decode(errors="replace").strip()) or "(no output)"
+    text = clip(out.decode(errors="replace").strip()) or "(no output)"
     if proc.returncode:
         text += f"\n[exit {proc.returncode}]"
     return text

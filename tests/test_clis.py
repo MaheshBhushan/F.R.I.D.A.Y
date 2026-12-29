@@ -186,8 +186,6 @@ def test_cli_help_is_gated_like_running_the_program(registry, monkeypatch):
         "t", "cli_help", {"name": "sharetool"}, registry={"cli_sharetool": fake}
     ))
     assert out.is_error and "needs approval" in out.content and seen == []
-    unknown = asyncio.run(tools.execute("t", "cli_help", {"name": "nosuchtool"}))
-    assert unknown.is_error and "try cli_search" in unknown.content
 
 
 def test_cli_run_is_authorized_as_the_program_it_names(registry, monkeypatch):

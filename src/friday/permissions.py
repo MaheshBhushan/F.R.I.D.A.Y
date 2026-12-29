@@ -27,7 +27,6 @@ class Risk(Enum):
     DESTRUCTIVE = "destructive"
 
 
-# The allowlist. A tool absent from this table is treated as DESTRUCTIVE.
 RISK: dict[str, Risk] = {
     "read_file": Risk.READ_ONLY,
     "list_processes": Risk.READ_ONLY,
@@ -83,9 +82,6 @@ RISK: dict[str, Risk] = {
 
 AUTO_EXECUTE = frozenset({Risk.READ_ONLY, Risk.SAFE_REVERSIBLE})
 
-# Tiers where the approval prompt must show the exact action verbatim.
-EXPLICIT_APPROVAL = frozenset({Risk.DESTRUCTIVE})
-
 
 class PermissionDenied(Exception):
     """Raised when a tool call is refused: unapproved, unrecognised, or with
@@ -105,12 +101,7 @@ class ApprovalRequest:
     # or private messages. FRIDAY_AUTO_APPROVE does not cover these.
     escalated: bool = False
 
-    @property
-    def requires_explicit_approval(self) -> bool:
-        return self.risk in EXPLICIT_APPROVAL
 
-
-# Supplied by the caller; returns True to allow the call.
 ApprovalCallback = Callable[[ApprovalRequest], Awaitable[bool]]
 
 
