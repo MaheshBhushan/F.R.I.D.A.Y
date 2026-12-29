@@ -117,7 +117,7 @@ The voice loop and WebSocket gateway run as supervised sibling tasks. A gateway 
 
 ## Measured performance
 
-These are live measurements recorded in [`GOLIVE.md`](GOLIVE.md), not estimates. Latencies are reported as percentiles where a distribution was measured.
+These are live measurements, not estimates. Latencies are reported as percentiles where a distribution was measured.
 
 | Stage | Result | Method |
 |---|---:|---|
@@ -445,6 +445,7 @@ tests/           automated test suite with fake service transports
 training/        resumable custom wake-word training pipeline
 deploy/          systemd user-service template
 android/         phone client for the gateway (build.sh, no Gradle)
+desktop/         Rust control panel for the gateway
 ```
 
 ## Configuration
@@ -511,7 +512,7 @@ External services are injected behind transport interfaces, so the automated sui
 
 ## Known limitations
 
-- No bundled custom “Friday” wake model yet; the default wake phrase is “alexa”.
+- The default wake phrase is “alexa”; `friday install` selects the bundled “Friday” and “Hey Friday” models.
 - Focused-window detection is unavailable on KDE Wayland; screen questions go through the `screenshot` tool instead.
 - The optional Kokoro backend synthesizes a whole sentence before playing it, so a long first sentence delays first audio more than Aura's streamed output does.
 - On Gemini's free tier, Google may use prompts and responses to improve its products. Reasoning turns send machine state, recalled memory, tool output, screenshots, and staged diffs. Use a paid Gemini key or `FRIDAY_LLM_BACKEND=anthropic` for private material.

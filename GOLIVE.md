@@ -448,6 +448,8 @@ looks like — collapsing them into one boolean makes it undiagnosable.
 | `spans.recent` | recent turn records (bounded 1..200) |
 | `say` | speak text; refused while a higher-priority app holds the mic |
 | `ask` | run a full turn from text — routing, brain and TTS, no microphone |
+| `shell` / `shell.kill` | run a command as the user, streaming its output; stop it |
+| `voice.hold` | make the laptop's voice loop drop its turns for `seconds`; 0 releases |
 
 `ask` is what makes the loop testable end to end without a human in the room.
 
