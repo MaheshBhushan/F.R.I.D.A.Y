@@ -186,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--slow-ms", type=float, default=3000)
     parser.add_argument("--missing-ms", type=float, default=10000)
     parser.add_argument("--last", type=int, default=200)
-    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--port", type=int, default=8767)
     parser.add_argument("--interval", type=float, default=2)
     parser.add_argument("--check", action="store_true", help="print a replay snapshot and exit; 1 if alerts")
     args = parser.parse_args(argv)

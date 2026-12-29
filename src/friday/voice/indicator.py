@@ -18,8 +18,8 @@ stall the buffer and cause a dropout. Callers transition around the stream
 (before open / after close), never inside it. The lock only guards against
 two asyncio tasks interleaving a redraw.
 
-Set FRIDAY_INDICATOR=0 to disable output entirely (state tracking still
-works, so tests and callers don't need to care).
+Set FRIDAY_INDICATOR=0 to stop drawing. State tracking, observers and the
+state file keep working.
 """
 
 from __future__ import annotations
@@ -137,7 +137,7 @@ def set_state(state: State, *, detail: str = "",
             out = stream if stream is not None else sys.stderr
             if out.isatty():
                 _render(state, out, detail)
-            _publish(state)
+        _publish(state)
     _notify(state, detail)
 
 

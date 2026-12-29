@@ -7,7 +7,7 @@ uv sync --extra dashboard --dev
 uv run python -m friday.dashboard
 ```
 
-Open <http://127.0.0.1:8766/>. The dashboard refreshes every five seconds and
+Open <http://127.0.0.1:8767/>. The dashboard refreshes every five seconds and
 exposes the same data at `/api/metrics`. It shows the latest 200 turns, stage
 offsets, stage deltas, accumulated durations, p50/p90/p99, and individual traces.
 It reads `~/.friday/spans.jsonl` and the adjacent `spans.jsonl.active` directory.
