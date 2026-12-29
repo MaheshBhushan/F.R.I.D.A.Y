@@ -160,21 +160,15 @@ class GeminiTransport:
         self,
         api_keys: str,
         *,
-        model: str | None = None,
-        reasoning_effort: str | None = None,
         client: httpx.AsyncClient | None = None,
         hedge_after: float = HEDGE_AFTER_S,
     ) -> None:
         self._keys = [key.strip() for key in api_keys.split(",") if key.strip()]
         if not self._keys:
             raise ValueError("GEMINI_API_KEY holds no key")
-        self.model = (
-            model or os.environ.get("FRIDAY_GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
-        )
+        self.model = os.environ.get("FRIDAY_GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
         self._effort = (
-            reasoning_effort
-            or os.environ.get("FRIDAY_GEMINI_REASONING", "").strip()
-            or DEFAULT_REASONING_EFFORT
+            os.environ.get("FRIDAY_GEMINI_REASONING", "").strip() or DEFAULT_REASONING_EFFORT
         )
         # One pooled client kept alive across turns: a fresh TLS handshake
         # costs ~60 ms, and httpx drops idle connections after 5 s by default.

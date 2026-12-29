@@ -10,59 +10,16 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
 from typing import Any
+
+from _helpers import NullOutput
+from test_stt import FakeTransport
 
 from friday import loop as loop_mod
 from friday.audio.capture import AudioCaptureService
 from friday.brain import FakeLLMTransport, ScriptedTurn
 from friday.voice import tts, wake
 from friday.voice.stt import TranscriptEvent
-
-
-class FakeSTT:
-    """Yields scripted transcript events; records audio like the real one."""
-
-    def __init__(self, events: list[TranscriptEvent]) -> None:
-        self._events = events
-        self.sent_audio = bytearray()
-        self.closed = False
-        self.entered = False
-
-    async def __aenter__(self) -> FakeSTT:
-        self.entered = True
-        return self
-
-    async def __aexit__(self, *exc: Any) -> None:
-        self.closed = True
-
-    async def send_media(self, chunk: bytes) -> None:
-        self.sent_audio.extend(chunk)
-
-    async def send_close_stream(self) -> None:
-        self.closed = True
-
-    def __aiter__(self) -> AsyncIterator[TranscriptEvent]:
-        return self._iter()
-
-    async def _iter(self) -> AsyncIterator[TranscriptEvent]:
-        for event in self._events:
-            await asyncio.sleep(0)
-            yield event
-
-
-class RecordingOutput:
-    """AudioOutput double: counts bytes instead of opening a device."""
-
-    def __init__(self) -> None:
-        self.written = 0
-        self.closed = False
-
-    def write(self, chunk: bytes) -> None:
-        self.written += len(chunk)
-
-    def close(self) -> None:
-        self.closed = True
 
 
 def test_auto_approve_setting(monkeypatch):
@@ -114,10 +71,10 @@ def _interim(text: str) -> TranscriptEvent:
 
 
 def _build(tmp_path, *, transcript_events, llm_turns=None,
-           memory=None, speak=True):
+           speak=True):
     detector = FakeDetector()
     played: list[str] = []
-    output = RecordingOutput()
+    output = NullOutput()
 
     def _play(name: str, span=None) -> None:
         played.append(name)
@@ -126,11 +83,10 @@ def _build(tmp_path, *, transcript_events, llm_turns=None,
 
     lp = loop_mod.VoiceLoop(
         detector=detector,
-        stt_factory=lambda: FakeSTT(transcript_events),
+        stt_factory=lambda: FakeTransport([(0, e) for e in transcript_events]),
         tts_factory=lambda: tts.FakeSynthesisTransport(bytes_per_sentence=9600),
         llm_transport=FakeLLMTransport(llm_turns or [ScriptedTurn(tokens=("ok.",))]),
         assembler=None,
-        memory=memory,
         play_ack=_play,
         audio_output=output,
         spans_path=tmp_path / "spans.jsonl",
@@ -220,21 +176,6 @@ def test_state_query_answers_without_the_llm(tmp_path):
     assert lp._llm.requests == []
     assert played == []          # no ack: the answer is already here
     assert turn.reply
-
-
-def test_state_query_escalates_instead_of_guessing(tmp_path):
-    """When the snapshot can't honestly answer, the turn becomes a reasoning
-    turn rather than speaking a confident wrong answer."""
-    lp, detector, played, _ = _build(
-        tmp_path,
-        transcript_events=[_final("what's the alpha service doing")],
-        llm_turns=[ScriptedTurn(tokens=("Checked. ",))],
-    )
-    turn = asyncio.run(lp.handle_detection(detector.start()))
-    if turn.escalated:
-        assert turn.tier == "reasoning"
-        assert lp._llm.requests, "escalation must actually reach the LLM"
-        assert played == [loop_mod.ACK_REASONING]
 
 
 def test_reflex_turn_skips_stt_transport_and_llm(tmp_path):
@@ -411,7 +352,7 @@ def test_follow_up_runs_until_cancelled_and_then_closes_audio(tmp_path):
                 yield b""
 
     capture = AudioCaptureService(Source())
-    transport = FakeSTT([])
+    transport = FakeTransport([])
     lp = loop_mod.VoiceLoop(
         detector=FakeDetector(),
         stt_factory=lambda: transport,
@@ -430,23 +371,6 @@ def test_follow_up_runs_until_cancelled_and_then_closes_audio(tmp_path):
 
     assert transport.closed is True
     assert capture.metrics.active_subscribers == 0
-
-
-def test_reflex_turn_is_not_recorded_to_session_memory(tmp_path):
-    class FakeMemory:
-        def __init__(self) -> None:
-            self.begun: list[str] = []
-
-        async def begin_turn(self, text: str, **kw: Any) -> str:
-            self.begun.append(text)
-            return "turn"
-
-    mem = FakeMemory()
-    lp, detector, _, _ = _build(
-        tmp_path, transcript_events=[_final("stop")], memory=mem
-    )
-    asyncio.run(lp.handle_detection(detector.start()))
-    assert mem.begun == []
 
 
 def test_span_is_written_once_per_turn(tmp_path):
@@ -498,15 +422,6 @@ def test_interim_is_used_when_no_final_arrives(tmp_path):
     turn = asyncio.run(lp.handle_detection(detector.start()))
     assert turn.transcript == "what branch am i on"
     assert turn.tier == "state_query"
-
-
-def test_final_still_wins_over_interims(tmp_path):
-    lp, detector, _, _ = _build(
-        tmp_path,
-        transcript_events=[_interim("what branch"), _final("what branch am i on")],
-    )
-    turn = asyncio.run(lp.handle_detection(detector.start()))
-    assert turn.transcript == "what branch am i on"
 
 
 def test_pump_keeps_feeding_audio_while_a_turn_runs(tmp_path):

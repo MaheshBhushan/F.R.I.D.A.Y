@@ -18,15 +18,14 @@ class TransformersTransport:
     text through the normal event path.
     """
 
-    def __init__(self, model: str, *, device: str = "auto", max_new_tokens: int = 512):
+    def __init__(self, model: str):
         try:
             from transformers import AutoModelForCausalLM, AutoTokenizer
         except ImportError as exc:
             raise RuntimeError("Install FRIDAY's local extra: pip install 'friday[local]'") from exc
 
         self._tokenizer = AutoTokenizer.from_pretrained(model)
-        self._model = AutoModelForCausalLM.from_pretrained(model, device_map=device)
-        self._max_new_tokens = max_new_tokens
+        self._model = AutoModelForCausalLM.from_pretrained(model, device_map="auto")
 
     @staticmethod
     def _messages(request: dict) -> list[dict]:
@@ -56,7 +55,7 @@ class TransformersTransport:
         with torch.inference_mode():
             output = self._model.generate(
                 **inputs,
-                max_new_tokens=self._max_new_tokens,
+                max_new_tokens=512,
                 do_sample=False,
                 pad_token_id=self._tokenizer.eos_token_id,
             )

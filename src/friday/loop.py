@@ -1,8 +1,5 @@
 """The assembled voice loop: wake -> STT -> route -> ack -> brain -> TTS.
 
-Everything before this module was verified as a component. This is the piece
-that makes FRIDAY a process rather than a collection of scripts.
-
 Design notes that are not obvious from the call order:
 
 * **The STT subscription is created at detection.** This freezes capture's
@@ -237,14 +234,12 @@ class VoiceLoop:
         self._follow_up = follow_up
         self._endpoint_config = endpoint_config or stt.EndpointConfig.from_env()
 
-        self._mic_gate = tts.MicGate()
         self._speaker: tts.TTSSpeaker | None = None
         self._turn_task: asyncio.Task | None = None
         self._stt_subscription: AudioSubscription | None = None
         self._interrupt_task: asyncio.Task | None = None
         self._hard_stop_lock = asyncio.Lock()
         self._ack_cancel = threading.Event()
-        self.mic_state: MicState = MicState.AVAILABLE
         self.audio_state = AudioTurnState.IDLE
         self.invalidated = 0
         self.turns: list[Turn] = []
@@ -343,7 +338,6 @@ class VoiceLoop:
 
     def _on_mic_state(self, state: MicState, owners: list) -> None:
         """Mirror the microphone state machine into the visible indicator."""
-        self.mic_state = state
         if state is MicState.PREEMPTING:
             self._set_audio_state(AudioTurnState.SUSPENDED)
         elif state is MicState.SUSPENDED:
@@ -381,37 +375,23 @@ class VoiceLoop:
         async def _finish() -> None:
             if task is not None:
                 await asyncio.gather(task, return_exceptions=True)
-            if self._capture is not None:
-                self._capture.reset()
-            self._arm_detector()
+            self._forget_audio()
 
         if task is not None and not task.done():
             return asyncio.create_task(_finish())
-        if self._capture is not None:
-            self._capture.reset()
-        self._arm_detector()
+        self._forget_audio()
         return None
 
     def _arm_detector(self) -> None:
-        """Arm the wake detector's warmup for a newly opened capture stream.
-
-        Same call as _forget_audio, opposite intent: that one drops retained
-        audio on the way out, this one refuses to trust the first ~1.2s on the
-        way in. Kept separate so the two reasons stay legible at the call site.
-        """
+        """Re-arm the wake detector's warmup: a freshly opened capture stream
+        drops a frame, and that discontinuity scores as a wake word a second later."""
         if self._detector is not None:
             with contextlib.suppress(Exception):
                 self._detector.begin_stream()
 
     def _forget_audio(self) -> None:
-        """Drop retained audio once the stream is closed.
-
-        `begin_stream()` clears the wake-word pre-roll ring, so a rolling
-        1.5s buffer of the room is not kept while someone else is on a call.
-        It also re-arms warmup, which the next session needs anyway: every
-        freshly opened capture stream drops a frame and that discontinuity
-        scores as a wake word about a second later.
-        """
+        """Drop retained audio once the stream is closed. `begin_stream()` clears
+        the wake-word pre-roll ring, so the room is not buffered during a call."""
         if self._capture is not None:
             self._capture.reset()
         self._arm_detector()
@@ -446,10 +426,8 @@ class VoiceLoop:
                 continue
             previous_task = self._turn_task
             # The turn runs as a task, NOT awaited here. Awaiting it stops
-            # this loop pumping frames, so feed_chunk never forwards audio
-            # to the live queue the turn is reading -- the turn then waits
-            # for audio that only this loop can deliver and hangs forever.
-            # Observed live on the very first real detection.
+            # this loop pumping frames, so audio never reaches the live queue
+            # the turn is reading and the turn hangs forever.
             span = TurnSpan("pending", turn_id=detection.turn_id or None, path=self._spans_path)
             span.mark("wake_detected")
             subscription = self._capture.subscribe_stt() if self._capture is not None else None
@@ -643,9 +621,7 @@ class VoiceLoop:
             events.emit("stt-connection", "closed", turn=span.turn_id)
         # Fall back to the last interim. `run_utterance` closes the turn at
         # MAX_WAIT_MS past VAD speech-end, which can land before Deepgram's
-        # final for a short or pause-heavy utterance -- observed live, with a
-        # complete interim transcript and no final at all. Requiring is_final
-        # would drop the turn silently: heard, understood, ignored.
+        # final; requiring is_final would drop the turn silently.
         return " ".join(final_parts) or best_interim
 
     async def _follow_up_window(self) -> None:
@@ -666,8 +642,6 @@ class VoiceLoop:
             except HardStopDetected:
                 await self._hard_stop(cancel_current=False)
                 break
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:  # noqa: BLE001
                 events.emit("turn", "failed", turn=span.turn_id, error=repr(exc))
                 break
@@ -743,7 +717,6 @@ class VoiceLoop:
                         "escalated",
                         frm="state_query",
                         to="reasoning",
-                        why=getattr(answer, "reason", None),
                     )
                     span.turn_kind = Tier.REASONING.value
                     turn.tier = Tier.REASONING.value
@@ -988,8 +961,6 @@ class VoiceLoop:
                             return
         except TimeoutError:
             events.debug("hard-stop", "listener-timeout")
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:  # a failed interrupt listener must not kill the loop
             events.emit("hard-stop", "listener-failed", error=repr(exc))
         finally:
@@ -1055,7 +1026,7 @@ class VoiceLoop:
             self._set_audio_state(AudioTurnState.SPEAKING, turn=span.turn_id)
 
         async with self._tts_factory() as transport:
-            speaker = tts.TTSSpeaker(transport, mic_gate=self._mic_gate, output=self._audio_output)
+            speaker = tts.TTSSpeaker(transport, output=self._audio_output)
             self._speaker = speaker
             try:
                 await speaker.speak(stream, span=span, before_play=_after_ack)
@@ -1068,8 +1039,6 @@ class VoiceLoop:
             raise asyncio.CancelledError
         turn.spoke = True
         turn.interrupted = turn.interrupted or speaker.stopped
-
-    # -- memory -----------------------------------------------------------
 
     # -- text entry points (gateway / CLI) --------------------------------
 

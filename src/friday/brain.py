@@ -44,9 +44,8 @@ from friday.voice import indicator
 # MTok). FRIDAY_MODEL selects another Claude model.
 DEFAULT_MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 4096
-# Model requests per turn, the last one forced to answer in text. Every round
-# resends the whole prompt, so this is a cost cap as much as a loop guard; a
-# turn that ran out of rounds used to end with tool results and nothing spoken.
+# Model requests per turn, the last forced to answer in text; every round
+# resends the whole prompt, so this is also a cost cap.
 MAX_TOOL_ROUNDS = 5
 # Sent on the final round: tools stay declared (earlier calls in the history
 # must remain valid) but the model may not call one.
@@ -172,7 +171,7 @@ def configured_transport() -> Transport:
 
         return GeminiTransport(require_key("GEMINI_API_KEY"))
     if backend == "anthropic":
-        return AnthropicTransport(_require_api_key())
+        return AnthropicTransport(require_key("ANTHROPIC_API_KEY"))
     model = os.environ.get("FRIDAY_LOCAL_MODEL")
     if not model:
         raise SystemExit("error: set FRIDAY_LOCAL_MODEL to a local or Hugging Face model ID")
@@ -227,14 +226,13 @@ class FakeLLMTransport:
 
 
 class MemoryRetriever(Protocol):
-    """Seam for the memory subsystem, which a later subtask owns. Nothing
-    here implements retrieval; `NullMemory` is the default."""
+    """async retrieve(query) -> recalled text."""
 
     async def retrieve(self, query: str) -> str: ...
 
 
 class NullMemory:
-    """Default retriever: no memory exists yet, so nothing is recalled."""
+    """Recalls nothing."""
 
     async def retrieve(self, query: str) -> str:
         return ""
@@ -249,7 +247,6 @@ class AssembledContext:
     assembled_at: float
     query: str
     hints: str = ""
-    reused: bool = False
 
 
 class ContextAssembler:
@@ -266,13 +263,11 @@ class ContextAssembler:
         *,
         memory: MemoryRetriever | None = None,
         snapshot_fn: Callable[[], dict] = state.snapshot,
-        summarize_fn: Callable[[dict], str] = state.summarize,
         hint_fn: Callable[[str], str] | None = None,
         stale_ok_seconds: float = STALE_OK_SECONDS,
     ) -> None:
         self._memory = memory or NullMemory()
         self._snapshot_fn = snapshot_fn
-        self._summarize_fn = summarize_fn
         self._hint_fn = _clis.hints if hint_fn is None else hint_fn
         self._stale_ok = stale_ok_seconds
         self._task: asyncio.Task | None = None
@@ -298,7 +293,7 @@ class ContextAssembler:
             # and a prewarm ran on a partial transcript.
             memory, hints = await self._recall(query)
             fresh = self._cached = replace(fresh, memory=memory, hints=hints, query=query)
-        return replace(fresh, reused=True)
+        return fresh
 
     async def _recall(self, query: str) -> tuple[str, str]:
         return await asyncio.gather(
@@ -320,7 +315,7 @@ class ContextAssembler:
             asyncio.to_thread(self._snapshot_fn), self._recall(query)
         )
         ctx = AssembledContext(
-            world_state=self._summarize_fn(snap),
+            world_state=state.summarize(snap),
             memory=memory,
             hints=hints,
             assembled_at=time.monotonic(),
@@ -353,8 +348,6 @@ def build_request(
     history: list | None = None,
     tools: list[dict] | None = None,
     system: str = SYSTEM_PROMPT,
-    model: str | None = None,
-    max_tokens: int = MAX_TOKENS,
 ) -> dict:
     """Assemble the request kwargs, static content first.
 
@@ -373,41 +366,14 @@ def build_request(
     user_content.append({"type": "text", "text": transcript})
 
     return {
-        "model": model or claude_model(),
-        "max_tokens": max_tokens,
-        # 1. stable: tool definitions
+        "model": claude_model(),
+        "max_tokens": MAX_TOKENS,
         "tools": tools,
-        # 2. stable: frozen system prompt, carrying the cache breakpoint
         "system": [
             {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
         ],
-        # 3. volatile: conversation, the current request last
         "messages": list(history or []) + [{"role": "user", "content": user_content}],
     }
-
-
-def ordered_blocks(request: dict) -> list[str]:
-    """Flat, labelled view of the request in provider render order. Used by
-    the tests (and `--demo`) to assert the static-first ordering."""
-    blocks: list[str] = []
-    for tool in request.get("tools") or []:
-        blocks.append(f"tool_def:{tool['name']}")
-    for block in request.get("system") or []:
-        cached = "+cache_control" if block.get("cache_control") else ""
-        blocks.append(f"system{cached}")
-    for message in request.get("messages") or []:
-        content = message["content"]
-        if isinstance(content, str):
-            blocks.append(f"{message['role']}:text")
-            continue
-        for block in content:
-            btype = block["type"] if isinstance(block, dict) else block.type
-            text = block.get("text", "") if isinstance(block, dict) else ""
-            if btype == "text" and text.startswith(WORLD_STATE_OPEN):
-                blocks.append(f"{message['role']}:world_state")
-            else:
-                blocks.append(f"{message['role']}:{btype}")
-    return blocks
 
 
 # --- the turn ---------------------------------------------------------------
@@ -420,7 +386,6 @@ class TurnResult:
 
     text: str = ""
     outcomes: list[ToolOutcome] = field(default_factory=list)
-    rounds: int = 0
     messages: list = field(default_factory=list)
 
 
@@ -463,7 +428,6 @@ async def complete(
     tools: list[dict] | None = None,
     span: TurnSpan | None = None,
     result: TurnResult | None = None,
-    max_rounds: int = MAX_TOOL_ROUNDS,
 ) -> AsyncIterator[str]:
     """Run one reasoning turn, yielding text tokens as they arrive.
 
@@ -495,11 +459,10 @@ async def complete(
         )
     first_token_marked = False
 
-    for round_index in range(max_rounds):
-        result.rounds = round_index + 1
+    for round_index in range(MAX_TOOL_ROUNDS):
         if span is not None and round_index == 0:
             span.mark("llm_sent")
-        if round_index == max_rounds - 1 and round_index > 0:
+        if round_index == MAX_TOOL_ROUNDS - 1 and round_index > 0:
             request = {**request, "tool_choice": NO_TOOLS}
         pending: tuple[ToolCall, ...] = ()
         assistant_content: Any = None
@@ -546,10 +509,6 @@ async def complete(
     indicator.settle()
     if span is not None:
         span.mark("task_complete")
-
-
-def _require_api_key() -> str:
-    return require_key("ANTHROPIC_API_KEY")
 
 
 async def _run_live(prompt: str) -> None:
