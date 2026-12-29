@@ -29,7 +29,7 @@ import os
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from friday import review, state
@@ -291,16 +291,20 @@ class ContextAssembler:
         if self._task is not None and not self._task.done():
             await self._task
         fresh = self._fresh()
-        if fresh is not None:
-            return AssembledContext(
-                world_state=fresh.world_state,
-                memory=fresh.memory,
-                assembled_at=fresh.assembled_at,
-                query=fresh.query,
-                hints=fresh.hints,
-                reused=True,
-            )
-        return await self._assemble(query, span)
+        if fresh is None:
+            return await self._assemble(query, span)
+        if fresh.query != query:
+            # The world state is reusable; recall and hints answer one query,
+            # and a prewarm ran on a partial transcript.
+            memory, hints = await self._recall(query)
+            fresh = self._cached = replace(fresh, memory=memory, hints=hints, query=query)
+        return replace(fresh, reused=True)
+
+    async def _recall(self, query: str) -> tuple[str, str]:
+        return await asyncio.gather(
+            self._memory.retrieve(query),
+            asyncio.to_thread(self._hint_fn, query),
+        )
 
     def _fresh(self) -> AssembledContext | None:
         if self._cached is None:
@@ -312,10 +316,8 @@ class ContextAssembler:
     async def _assemble(self, query: str, span: TurnSpan | None) -> AssembledContext:
         # summarize() rather than the raw snapshot: the snapshot is a large
         # JSON blob and only the summary belongs in a prompt.
-        snap, memory, hints = await asyncio.gather(
-            asyncio.to_thread(self._snapshot_fn),
-            self._memory.retrieve(query),
-            asyncio.to_thread(self._hint_fn, query),
+        snap, (memory, hints) = await asyncio.gather(
+            asyncio.to_thread(self._snapshot_fn), self._recall(query)
         )
         ctx = AssembledContext(
             world_state=self._summarize_fn(snap),

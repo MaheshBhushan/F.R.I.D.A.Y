@@ -330,6 +330,25 @@ async def test_fresh_context_is_reused_under_five_seconds():
 
 
 @sync
+async def test_a_prewarm_on_a_partial_does_not_fix_recall_and_hints():
+    class EchoMemory:
+        async def retrieve(self, query):
+            return f"memory for {query}"
+
+    calls = []
+    assembler = ContextAssembler(
+        memory=EchoMemory(), hint_fn=lambda q: f"hints for {q}",
+        snapshot_fn=lambda: (calls.append(1), FAKE_SNAP)[1],
+    )
+    assembler.prewarm("what's")
+    for query in ("what's my sister's name", "play some music"):
+        context = await assembler.get(query)
+        assert context.memory == f"memory for {query}"
+        assert context.hints == f"hints for {query}"
+    assert len(calls) == 1
+
+
+@sync
 async def test_stale_context_beyond_the_window_is_reassembled():
     calls = []
     assembler = ContextAssembler(
