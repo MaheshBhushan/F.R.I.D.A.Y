@@ -1,7 +1,6 @@
 """Write `clis.generated.toml`: every user-level executable FRIDAY may drive.
 
-Hand-writing a registry entry per tool was the bottleneck: 10 curated CLIs
-against ~90 installed. This walks the user bin directories, asks each program
+This walks the user bin directories, asks each program
 for `--help`, keeps the first useful lines it prints, and writes the registry
 that `friday.tools.clis.load` reads *after* the hand-written file -- so
 curation is never overwritten, and a tool the scan misses can still be added

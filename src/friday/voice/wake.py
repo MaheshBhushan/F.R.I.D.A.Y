@@ -6,8 +6,6 @@ stream that starts with the buffered pre-roll audio (so cloud STT socket
 setup latency never clips the first word of the command) followed by
 live audio with no gap and no duplicated samples.
 
-Capture backend: sounddevice (installs cleanly via pip/uv on this
-machine's PortAudio; pyaudio needs extra system dev headers to build).
 Wake-word engine: openwakeword, pretrained "alexa" model, run through
 the onnx inference framework (the tflite_runtime wheel in this venv is
 built against numpy 1.x and segfaults/raises under numpy 2.x; onnx has
@@ -37,19 +35,13 @@ CHUNK_SAMPLES = 1280  # 80ms @ 16kHz mono int16 - openWakeWord's native frame si
 PREROLL_SECONDS = 1.5
 PREROLL_CHUNKS = -(-int(PREROLL_SECONDS * SAMPLE_RATE) // CHUNK_SAMPLES)  # ceil
 DEFAULT_THRESHOLD = 0.5
-# Chunks to buffer without running inference after the detector starts.
-# A freshly opened capture stream drops its second frame (measured: chunk 1
-# came back at rms 4.7 between neighbours at 302 and 362), and openWakeWord's
-# feature window is about a second wide, so that discontinuity reliably scores
-# as a wake word 0.72-1.12s later -- a phantom turn on every startup, every
-# time. 15 chunks (1.2s) clears the window before the first prediction.
+# Chunks to buffer without running inference after a capture stream opens.
+# openWakeWord's feature window is about 1 s, so the first prediction must be
+# discarded: 15 chunks (1.2 s) clears the window.
 WARMUP_CHUNKS = 15
 
-# Only two pretrained models ship with openwakeword: "alexa" and "hey_jarvis".
-# There is no "friday" model, so saying her name does nothing -- the single most
-# confusing property of this system, and worth an env var rather than a code
-# edit to change. FRIDAY_WAKE_MODEL takes a comma-separated list; every name
-# must be one openwakeword can resolve, or Model() raises at construction.
+# FRIDAY_WAKE_MODEL takes a comma-separated list of model names; every name
+# must resolve, or Model() raises at construction.
 _MODEL_ENV = "FRIDAY_WAKE_MODEL"
 
 # Two false-accept filters, both from openWakeWord's own recommendations
@@ -181,7 +173,6 @@ def available_models() -> tuple[str, ...]:
     return tuple(sorted(p.stem for p in MODELS_DIR.glob("*.onnx")))
 
 
-DEFAULT_MODELS = ("alexa",)
 # Scores below this are silence and noise; logging them at debug would emit
 # 12.5 lines a second and bury the near-misses that actually diagnose a
 # "wake word not working" report.
@@ -192,16 +183,8 @@ SCORE_LOG_FLOOR = 0.10
 DEAD_STREAM_LEVEL = 25.0
 SPEECH_LEVEL = 600.0
 
-# openWakeWord keeps 10 seconds of raw audio in a Python deque
-# (deque(maxlen=sr*10) = 160,000 int objects) and, once per 80ms frame, does
-#     list(self.raw_data_buffer)[-n_samples-480:]
-# to get the newest ~1,760 samples. That materialises all 160,000 as Python
-# ints and discards 99% of them. Profiled on this machine it was 25% of the
-# daemon's entire idle CPU -- more than the melspectrogram model itself.
-#
-# Nothing in openwakeword reads further back than n_samples+480, so a one
-# second buffer keeps a ~9x safety margin over the 1,760 actually needed while
-# cutting the per-frame copy by 10x. Measured: 1.51ms -> 0.03ms per frame.
+# openWakeWord reads at most n_samples+480 samples of its raw-audio deque but
+# list()-copies the whole 10 s deque every 80 ms frame; one second is enough.
 RAW_BUFFER_SECONDS = 1.0
 TEST_WAV = Path(__file__).resolve().parent.parent / "test_data" / "alexa_test.wav"
 
@@ -285,8 +268,6 @@ class WakeWordDetector:
         self,
         model_names: tuple[str, ...] | None = None,
         threshold: float | None = None,
-        preroll_chunks: int = PREROLL_CHUNKS,
-        inference_framework: str = "onnx",
         warmup_chunks: int = WARMUP_CHUNKS,
         vad_threshold: float | None = None,
         min_hits: int | None = None,
@@ -313,7 +294,7 @@ class WakeWordDetector:
         self.vad_threshold = options.get("vad_threshold", 0.0)
         self.speex = bool(options.get("enable_speex_noise_suppression"))
         self._model = Model(wakeword_models=list(resolve_models(model_names)),
-                            inference_framework=inference_framework, **options)
+                            inference_framework="onnx", **options)
         self._shrink_raw_buffer()
         # openwakeword's few multi-class models return a dict of labels; leave those alone.
         if self.vad_threshold > 0 and set(self._model.model_outputs.values()) == {1}:
@@ -322,7 +303,7 @@ class WakeWordDetector:
                     threshold=",".join(f"{n}={self.threshold_for(n)}" for n in model_names),
                     warmup=warmup_chunks, vad=self.vad_threshold, hits=self.min_hits,
                     speex=self.speex)
-        self._ring: deque[bytes] = deque(maxlen=preroll_chunks)
+        self._ring: deque[bytes] = deque(maxlen=PREROLL_CHUNKS)
         self._active_live: asyncio.Queue[bytes | None] | None = None
 
     def _shrink_raw_buffer(self) -> None:
@@ -346,10 +327,6 @@ class WakeWordDetector:
     @property
     def ring_samples(self) -> int:
         return sum(len(c) // 2 for c in self._ring)
-
-    @property
-    def ring_seconds(self) -> float:
-        return self.ring_samples / SAMPLE_RATE
 
     def begin_stream(self) -> None:
         """Arm warmup for a newly opened capture stream. Call once per stream."""
@@ -499,16 +476,14 @@ async def probe(seconds: float = 20.0, threshold: float | None = None,
     audio without taking the microphone away from her -- a diagnostic that
     silences the thing being diagnosed is useless.
     """
-    import numpy as np
     import sounddevice as sd
 
     from friday.voice import devices
 
-    routing = devices.apply()
+    source = devices.apply()
     detector = WakeWordDetector(threshold=threshold, model_names=models)
     detector.begin_stream()
-    print(f"source: {routing.source or 'default'}"
-          f"{'  (degraded: ' + routing.reason + ')' if routing.degraded else ''}")
+    print(f"source: {source or 'default'}")
     print(f"models: {', '.join(f'{n} ({detector.threshold_for(n)})' for n in detector.model_names)}")
     print(f"speak the wake word; {seconds:.0f}s\n")
     print(f"{'time':>5}  {'level':>6}  {'score':>6}  best-model")
@@ -522,11 +497,11 @@ async def probe(seconds: float = 20.0, threshold: float | None = None,
 
     t0 = time.time()
     peak_score, peak_model, fires, peak_level = 0.0, "-", 0, 0.0
-    win_level, win_score, win_model, win_n = 0.0, 0.0, "-", 0
+    win_level, win_score, win_model = 0.0, 0.0, "-"
     next_report = 1.0
     with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=CHUNK_SAMPLES,
                            dtype="int16", channels=1, callback=_callback,
-                           device=devices.input_device()):
+                           device=devices.DEVICE):
         while True:
             elapsed = time.time() - t0
             if elapsed >= seconds:
@@ -547,7 +522,6 @@ async def probe(seconds: float = 20.0, threshold: float | None = None,
             fired = warm and score >= detector.threshold_for(top)
             win_level = max(win_level, level)
             peak_level = max(peak_level, level)
-            win_n += 1
             if warm and score > win_score:
                 win_score, win_model = score, top
             if fired:
@@ -559,7 +533,7 @@ async def probe(seconds: float = 20.0, threshold: float | None = None,
                 flag = "  <-- WAKE" if win_score >= detector.threshold_for(win_model) else ""
                 print(f"{elapsed:5.1f}  {win_level:6.0f}  {win_score:6.3f}  "
                       f"{win_model:<12} {bar}{flag}")
-                win_level, win_score, win_model, win_n = 0.0, 0.0, "-", 0
+                win_level, win_score, win_model = 0.0, 0.0, "-"
                 next_report = elapsed + 1.0
 
     print(f"\npeak score {peak_score:.3f} ({peak_model}), fires {fires}")

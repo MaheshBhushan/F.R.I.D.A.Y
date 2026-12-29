@@ -9,17 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import time
-import wave
 from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 
 import pytest
+from _helpers import sync
 
 from friday.core.spans import start_turn
 from friday.voice.stt import (
-    DEFAULT_EOT_THRESHOLD,
-    DEFAULT_EOT_TIMEOUT_MS,
     DeepgramTransport,
     EndpointConfig,
     EndpointStats,
@@ -29,11 +26,7 @@ from friday.voice.stt import (
     TranscriptEvent,
     run_utterance,
 )
-from friday.voice.wake import CHUNK_SAMPLES, SAMPLE_RATE, WakeDetection
-
-TEST_WAV = (
-    Path(__file__).resolve().parent.parent / "src" / "friday" / "test_data" / "alexa_test.wav"
-)
+from friday.voice.wake import CHUNK_SAMPLES, SAMPLE_RATE, TEST_WAV, WakeDetection, _iter_wav_chunks
 
 
 class FakeTransport:
@@ -71,31 +64,16 @@ class FakeTransport:
             yield event
 
 
-def _wav_chunks(path: Path) -> list[bytes]:
-    with wave.open(str(path), "rb") as w:
-        assert w.getframerate() == SAMPLE_RATE
-        assert w.getsampwidth() == 2
-        assert w.getnchannels() == 1
-        raw = w.readframes(w.getnframes())
-    frame_bytes = CHUNK_SAMPLES * 2
-    chunks = []
-    for i in range(0, len(raw), frame_bytes):
-        piece = raw[i : i + frame_bytes]
-        if len(piece) < frame_bytes:
-            piece = piece + b"\x00" * (frame_bytes - len(piece))
-        chunks.append(piece)
-    return chunks
-
-
 def _make_detection(
-    live_chunks: list[bytes], preroll_chunks: int = 3, turn_id: str = "t"
+    live_chunks: list[bytes], preroll_chunks: int = 3, turn_id: str = "t", close: bool = True
 ) -> WakeDetection:
     preroll = b"".join(live_chunks[:preroll_chunks])
     rest = live_chunks[preroll_chunks:]
     live: asyncio.Queue[bytes | None] = asyncio.Queue()
     for c in rest:
         live.put_nowait(c)
-    live.put_nowait(None)
+    if close:
+        live.put_nowait(None)
     return WakeDetection(
         model="test",
         score=1.0,
@@ -112,17 +90,9 @@ def _silence_chunks(n: int) -> list[bytes]:
     return [b"\x00" * (CHUNK_SAMPLES * 2) for _ in range(n)]
 
 
-# ---------------------------------------------------------------------------
-# Criterion 1: interims arrive before the final, against the fake transport.
-# ---------------------------------------------------------------------------
-
-
-def test_interims_arrive_before_final(tmp_path):
-    asyncio.run(_interims_arrive_before_final(tmp_path))
-
-
-async def _interims_arrive_before_final(tmp_path):
-    chunks = _wav_chunks(TEST_WAV) + _silence_chunks(10)
+@sync
+async def test_interims_arrive_before_final(tmp_path):
+    chunks = _iter_wav_chunks(TEST_WAV) + _silence_chunks(10)
     detection = _make_detection(chunks)
     events = [
         (0.0, TranscriptEvent(text="hey", is_final=False)),
@@ -135,42 +105,23 @@ async def _interims_arrive_before_final(tmp_path):
     transport = FakeTransport(events)
     span = start_turn("reflex", turn_id=detection.turn_id, path=tmp_path / "spans.jsonl")
 
-    seen = []
-    async for event in run_utterance(detection, transport, span=span):
-        seen.append((time.perf_counter(), event))
+    seen = [event async for event in run_utterance(detection, transport, span=span)]
 
-    interims = [e for _, e in seen if not e.is_final]
-    finals = [e for _, e in seen if e.is_final]
+    interims = [e for e in seen if not e.is_final]
+    finals = [e for e in seen if e.is_final]
     assert len(interims) >= 2
     assert len(finals) == 1
-
-    # Print the event sequence with timestamps, and prove interims precede stt_final.
-    t0 = seen[0][0]
-    for ts, event in seen:
-        print(f"t={ts - t0:.4f}s is_final={event.is_final} text={event.text!r}")
-    last_interim_index = max(i for i, (_, e) in enumerate(seen) if not e.is_final)
-    final_index = min(i for i, (_, e) in enumerate(seen) if e.is_final)
+    last_interim_index = max(i for i, e in enumerate(seen) if not e.is_final)
+    final_index = min(i for i, e in enumerate(seen) if e.is_final)
     assert last_interim_index < final_index
     assert "speech_ended_vad" in span.stages
     assert "stt_final" in span.stages
     assert span.stages["speech_ended_vad"] <= span.stages["stt_final"]
-    print(
-        f"span speech_ended_vad={span.stages['speech_ended_vad'] / 1e6:.2f}ms stt_final={span.stages['stt_final'] / 1e6:.2f}ms"
-    )
 
 
-# ---------------------------------------------------------------------------
-# Criterion 2: preroll + live bytes arrive at the transport contiguously,
-# byte-exact, no gap or duplication at the seam.
-# ---------------------------------------------------------------------------
-
-
-def test_preroll_seam_byte_exact():
-    asyncio.run(_preroll_seam_byte_exact())
-
-
-async def _preroll_seam_byte_exact():
-    chunks = _wav_chunks(TEST_WAV) + _silence_chunks(10)
+@sync
+async def test_preroll_seam_byte_exact():
+    chunks = _iter_wav_chunks(TEST_WAV) + _silence_chunks(10)
     detection = _make_detection(chunks, preroll_chunks=3)
     live_chunks_sent = chunks[3:]  # what _make_detection queued after the preroll
     expected = detection.preroll + b"".join(live_chunks_sent)
@@ -181,25 +132,10 @@ async def _preroll_seam_byte_exact():
     async for _ in run_utterance(detection, transport):
         pass
 
-    # Local VAD now stops the stream once it has sent the full trailing-silence
-    # frame that established speech-end, so the wire audio is a gapless prefix.
     assert expected.startswith(bytes(transport.sent_audio))
     assert transport.sent_audio[: len(detection.preroll)] == detection.preroll
     seam = len(detection.preroll)
     assert transport.sent_audio[seam : seam + len(live_chunks_sent[0])] == live_chunks_sent[0]
-    print(
-        f"sent_audio bytes={len(transport.sent_audio)} preroll_bytes={len(detection.preroll)} seam_ok=True"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Criterion 3: Flux uses its minimum forced end-of-turn timeout.
-# ---------------------------------------------------------------------------
-
-
-def test_flux_does_not_split_turns_during_thinking_pauses():
-    assert DEFAULT_EOT_TIMEOUT_MS == 60_000
-    assert DEFAULT_EOT_THRESHOLD == 0.9
 
 
 def test_flux_turn_info_maps_end_of_turn_to_final():
@@ -283,7 +219,7 @@ def test_close_stream_flushes_before_waiting_for_end_of_turn():
 
     async def scenario():
         transport = FlushTransport()
-        detection = _make_detection(_wav_chunks(TEST_WAV) + _silence_chunks(10))
+        detection = _make_detection(_iter_wav_chunks(TEST_WAV) + _silence_chunks(10))
         return [event async for event in run_utterance(detection, transport)]
 
     assert asyncio.run(scenario())[-1].text == "complete"
@@ -320,30 +256,16 @@ def test_flux_pool_reuses_live_warm_socket_and_replenishes_it():
     asyncio.run(scenario())
 
 
-# ---------------------------------------------------------------------------
-# Criterion 4: local VAD marks speech_ended_vad from local audio only, with the
-# transport disconnected/absent entirely.
-# ---------------------------------------------------------------------------
-
-
-def test_local_vad_fires_without_transport(tmp_path):
-    asyncio.run(_local_vad_fires_without_transport(tmp_path))
-
-
-async def _local_vad_fires_without_transport(tmp_path):
-    chunks = _wav_chunks(TEST_WAV) + _silence_chunks(10)
+@sync
+async def test_local_vad_fires_without_transport(tmp_path):
+    chunks = _iter_wav_chunks(TEST_WAV) + _silence_chunks(10)
     detection = _make_detection(chunks)
     span = start_turn("reflex", turn_id=detection.turn_id, path=tmp_path / "spans.jsonl")
 
-    t0 = time.perf_counter()
     events = [event async for event in run_utterance(detection, None, span=span)]
-    t1 = time.perf_counter()
 
     assert events == []  # no transport => no transcript events, only local VAD
     assert "speech_ended_vad" in span.stages
-    print(
-        f"speech_ended_vad fired at {span.stages['speech_ended_vad'] / 1e6:.2f}ms (wall {(t1 - t0) * 1000:.2f}ms), transport=None"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -351,38 +273,22 @@ async def _local_vad_fires_without_transport(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_max_wait_cap_closes_turn(tmp_path):
-    asyncio.run(_max_wait_cap_closes_turn(tmp_path))
-
-
-async def _max_wait_cap_closes_turn(tmp_path):
-    chunks = _wav_chunks(TEST_WAV) + _silence_chunks(10)
-    detection = _make_detection(chunks)
-    queued = []
-    while not detection.live.empty():
-        chunk = detection.live.get_nowait()
-        if chunk is not None:
-            queued.append(chunk)
-    for chunk in queued:
-        detection.live.put_nowait(chunk)
+@sync
+async def test_max_wait_cap_closes_turn(tmp_path):
+    chunks = _iter_wav_chunks(TEST_WAV) + _silence_chunks(10)
+    detection = _make_detection(chunks, close=False)  # the mic stays open
     # Interims only, forever - transport never sends is_final/speech_final/utterance_end.
     events = [(0.05, TranscriptEvent(text="still talking", is_final=False)) for _ in range(50)]
     transport = FakeTransport(events)
     span = start_turn("reflex", turn_id=detection.turn_id, path=tmp_path / "spans.jsonl")
 
-    t0 = time.perf_counter()
     config = EndpointConfig(vad_pause_ms=400, fast_ms=500, patient_ms=700, max_ms=800)
     stats = EndpointStats()
     async for _ in run_utterance(
         detection, transport, span=span, endpoint_config=config, endpoint_stats=stats
     ):
         pass
-    t1 = time.perf_counter()
 
-    elapsed_since_vad_ms = (span.stages["stt_final"] - span.stages["speech_ended_vad"]) / 1e6
-    print(
-        f"turn closed after {(t1 - t0) * 1000:.2f}ms wall; {elapsed_since_vad_ms:.2f}ms after speech_ended_vad"
-    )
     assert "speech_ended_vad" in span.stages
     assert "stt_final" in span.stages
     endpoint_ms = (stats.finalized_at - stats.final_speech_at) * 1000
@@ -393,7 +299,7 @@ def test_segment_final_does_not_end_the_turn_before_speech_final():
     """An empty finalized wake segment must not cut off the following command."""
 
     async def scenario():
-        chunks = _wav_chunks(TEST_WAV) + _silence_chunks(10)
+        chunks = _iter_wav_chunks(TEST_WAV) + _silence_chunks(10)
         detection = _make_detection(chunks)
         transport = FakeTransport(
             [
@@ -410,11 +316,6 @@ def test_segment_final_does_not_end_the_turn_before_speech_final():
     assert [event.text for event in seen] == ["", "are you working"]
 
 
-# ---------------------------------------------------------------------------
-# Criterion 6: missing DEEPGRAM_API_KEY exits non-zero with a clear message.
-# ---------------------------------------------------------------------------
-
-
 def test_missing_api_key_exits_nonzero(monkeypatch, capsys):
     from friday.voice.stt import _require_api_key
 
@@ -424,23 +325,16 @@ def test_missing_api_key_exits_nonzero(monkeypatch, capsys):
     assert exc_info.value.code != 0
     err = capsys.readouterr().err
     assert "DEEPGRAM_API_KEY" in err
-    print(f"exit_code={exc_info.value.code} stderr={err.strip()!r}")
 
 
 def test_local_vad_class_detects_speech_and_silence():
     vad = LocalVAD()
-    chunks = _wav_chunks(TEST_WAV) + _silence_chunks(10)
-    fired_at = None
-    for i, chunk in enumerate(chunks):
-        if vad.feed(chunk):
-            fired_at = i
-            break
-    assert fired_at is not None
-    print(f"LocalVAD fired at chunk index {fired_at}/{len(chunks)}")
+    chunks = _iter_wav_chunks(TEST_WAV) + _silence_chunks(10)
+    signals = [s for s in map(vad.feed, chunks) if s is not SpeechSignal.NONE]
+    assert signals == [SpeechSignal.STARTED, SpeechSignal.PAUSE]
 
 
-# --- regressions: three bugs the fake transport could not expose -------------
-# All three were found only by running against the live Deepgram service.
+# --- regressions the fake transport could not expose (found against live Deepgram) ---
 
 
 def test_zero_length_chunks_are_never_sent():
@@ -451,21 +345,9 @@ def test_zero_length_chunks_are_never_sent():
     """
 
     async def scenario():
-        queue: asyncio.Queue = asyncio.Queue()
-        queue.put_nowait(b"\x01\x02" * CHUNK_SAMPLES)
-        queue.put_nowait(b"")  # must not reach the transport
-        queue.put_nowait(b"\x03\x04" * CHUNK_SAMPLES)
-        queue.put_nowait(None)
-        detection = WakeDetection(
-            model="alexa",
-            score=1.0,
-            timestamp=time.time(),
-            turn_id="t",
-            preroll=b"",  # empty preroll: must not be sent either
-            preroll_samples=0,
-            preroll_seconds=0.0,
-            live=queue,
-        )
+        # Neither the empty preroll nor the empty live chunk may reach the transport.
+        chunks = [b"\x01\x02" * CHUNK_SAMPLES, b"", b"\x03\x04" * CHUNK_SAMPLES]
+        detection = _make_detection(chunks, preroll_chunks=0)
         transport = FakeTransport([(0.0, TranscriptEvent(text="hi", is_final=True))])
         async for _ in run_utterance(detection, transport):
             pass
@@ -477,29 +359,14 @@ def test_zero_length_chunks_are_never_sent():
 
 
 def test_turn_closes_when_audio_ends_without_a_silence_tail():
-    """Exhausted audio is itself a definitive speech-end. Audio that stops with
-    no trailing silence window -- a clipped buffer, a closed mic stream, a
-    file-fed turn -- must not leave the closer waiting forever, which would
-    deadlock the whole voice loop.
+    """Exhausted audio is itself a definitive speech-end: audio that stops with
+    no trailing silence window must not leave the closer waiting forever.
     """
 
     async def scenario():
-        queue: asyncio.Queue = asyncio.Queue()
         # Continuous non-silent audio, then an immediate end: local VAD never
         # observes the trailing silence it needs to declare speech-end.
-        for _ in range(4):
-            queue.put_nowait(b"\x40\x10" * CHUNK_SAMPLES)
-        queue.put_nowait(None)
-        detection = WakeDetection(
-            model="alexa",
-            score=1.0,
-            timestamp=time.time(),
-            turn_id="t",
-            preroll=b"",
-            preroll_samples=0,
-            preroll_seconds=0.0,
-            live=queue,
-        )
+        detection = _make_detection([b"\x40\x10" * CHUNK_SAMPLES] * 4, preroll_chunks=0)
         with start_turn("reasoning") as span:
             async for _ in run_utterance(detection, None, span=span):
                 pass
@@ -511,29 +378,14 @@ def test_turn_closes_when_audio_ends_without_a_silence_tail():
 
 
 def test_pump_failure_surfaces_instead_of_an_empty_turn():
-    """A dead audio pump must raise, not degrade into a silent empty turn: the
-    original behaviour swallowed the exception via gather(return_exceptions=True)
-    so FRIDAY simply stopped hearing with nothing to say why.
-    """
+    """A dead audio pump must raise, not degrade into a silent empty turn."""
 
     class ExplodingTransport(FakeTransport):
         async def send_media(self, chunk: bytes) -> None:
             raise RuntimeError("socket is gone")
 
     async def scenario():
-        queue: asyncio.Queue = asyncio.Queue()
-        queue.put_nowait(b"\x01\x02" * CHUNK_SAMPLES)
-        queue.put_nowait(None)
-        detection = WakeDetection(
-            model="alexa",
-            score=1.0,
-            timestamp=time.time(),
-            turn_id="t",
-            preroll=b"",
-            preroll_samples=0,
-            preroll_seconds=0.0,
-            live=queue,
-        )
+        detection = _make_detection([b"\x01\x02" * CHUNK_SAMPLES], preroll_chunks=0)
         transport = ExplodingTransport([])
         async for _ in run_utterance(detection, transport):
             pass

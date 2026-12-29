@@ -1,25 +1,9 @@
 """Plays a pre-rendered acknowledgement straight from disk - zero synthesis
 on the critical path. See scripts/render_acks.py for how the bank is built.
 
-Playback backend: sounddevice, not a paplay/pw-play subprocess. Measured on
-this machine (2026-08-22): a warm subprocess.run(["pw-play", tiny.wav]) costs
-~21ms p50 / ~27ms p90 (fork+exec+PipeWire client connect, measured with a
-5ms-silence WAV to isolate spawn overhead from playback duration); paplay
-was worse at ~31ms p50. sd.play() on an already-open process (PortAudio
-stream opened once at import time, like wake.py's capture_loop already does)
-returns from the call in ~13-26ms with no fork/exec at all. Since ack.py runs
-inside the long-lived FRIDAY process (not spawned per-utterance), sounddevice
-avoids process-spawn latency entirely and was faster in every trial.
-
-`ack_audible` is marked using sounddevice's OutputStream `time` callback
-info, not when play_ack() is called: PortAudio's callback-based streams
-report `time.outputBufferDacTime` (the estimated DAC output time for the
-buffer being submitted) versus `time.currentTime` in the same clock domain,
-both driven by the audio backend rather than wall-clock guesses at the
-Python call site. We start a stream, and in the very first callback invoked
-mark the span using that DAC-time estimate translated back to
-`time.perf_counter()` - this is the closest available signal to "audio
-actually begins hitting the device" without kernel/ALSA instrumentation.
+Playback is an in-process sounddevice stream, not a pw-play/paplay subprocess,
+which would add ~20-30 ms of spawn latency. `ack_audible` is marked at the
+stream's first callback.
 """
 
 from __future__ import annotations
@@ -55,7 +39,6 @@ def list_acks() -> list[str]:
 def play_ack(
     name: str,
     span: TurnSpan | None = None,
-    blocking: bool = True,
     stop_event: threading.Event | None = None,
 ) -> None:
     """Play the ack named `name` (matches a stem in acks/*.wav).
@@ -95,17 +78,16 @@ def play_ack(
         channels=1,
         dtype="int16",
         callback=_callback,
-        device=devices.output_device(),
+        device=devices.DEVICE,
     )
     # Transition outside the callback: the indicator writes a file, and the
     # callback runs on the audio thread where that risks a dropout.
     with indicator.during(indicator.State.TALKING), stream:
-        if blocking:
-            duration = len(data) / sr
-            if stop_event is None:
-                time.sleep(duration + 0.05)
-            else:
-                stop_event.wait(duration + 0.05)
+        duration = len(data) / sr
+        if stop_event is None:
+            time.sleep(duration + 0.05)
+        else:
+            stop_event.wait(duration + 0.05)
 
 
 def main() -> int:

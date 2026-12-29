@@ -20,7 +20,7 @@ import argparse
 import time
 from collections import defaultdict
 
-from friday.memory import DEFAULT_DB_PATH, Memory
+from friday.memory import Memory
 
 # A month is settled: nobody is still adding to it, and the raw turns stay
 # searchable for a month before they leave the prompt slice.
@@ -65,17 +65,13 @@ def consolidate(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="consolidate_memory")
-    parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
-    parser.add_argument("--min-age-days", type=float, default=MIN_AGE_DAYS)
-    parser.add_argument("--min-rows", type=int, default=MIN_ROWS)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
-    mem = Memory(args.db)
+    mem = Memory()
     try:
         for project, summary, folded in consolidate(
-            mem, min_age_days=args.min_age_days, min_rows=args.min_rows,
-            dry_run=args.dry_run,
+            mem, min_age_days=MIN_AGE_DAYS, min_rows=MIN_ROWS, dry_run=args.dry_run
         ):
             print(f"[{project or 'general'}] folded {folded}: {summary}")
     finally:

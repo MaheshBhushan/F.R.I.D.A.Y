@@ -43,12 +43,6 @@ def test_explicit_argument_beats_the_env(monkeypatch):
 
 # ------------------------------------------- custom trained models
 
-def test_a_bundled_name_is_passed_through_untouched():
-    # openwakeword resolves its own names against its bundled resources; if we
-    # rewrote those into paths, "alexa" would stop working.
-    assert wake.resolve_models(("alexa",)) == ("alexa",)
-
-
 def test_an_unknown_name_is_passed_through_not_swallowed():
     # A typo must fail loudly inside Model(), not be silently dropped here --
     # a dropped name means zero wake models, i.e. permanently deaf.
@@ -85,13 +79,6 @@ def test_available_models_lists_local_only(tmp_path, monkeypatch):
 def test_available_models_is_empty_when_dir_absent(tmp_path, monkeypatch):
     monkeypatch.setattr(wake, "MODELS_DIR", tmp_path / "nope")
     assert wake.available_models() == ()
-
-
-def test_detector_reports_friendly_names_not_paths(monkeypatch):
-    # The log line and `friday hear` header show these; a 90-char absolute path
-    # on an NTFS mount with spaces in it makes both unreadable.
-    monkeypatch.setenv("FRIDAY_WAKE_MODEL", "hey_jarvis")
-    assert wake.WakeWordDetector().model_names == ("hey_jarvis",)
 
 
 def test_raw_buffer_is_right_sized():

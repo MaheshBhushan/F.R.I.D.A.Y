@@ -1,7 +1,7 @@
 """Deepgram streaming STT with adaptive conversational endpointing.
 
-Consumes AudioCaptureService subscriptions (with the legacy `WakeDetection`
-handoff retained for file/tests) and streams them to Deepgram, while a local
+Consumes AudioCaptureService subscriptions (or a `WakeDetection` handoff when
+there is no capture service) and streams them to Deepgram, while a local
 webrtcvad-based detector supplies speech activity. Flux (v2 socket, default)
 ends turns with EndOfTurn; bounded adaptive deadlines after a local pause are
 the fallback. Nova-3 (v1 socket) has no semantic end of turn: the deadlines
@@ -11,13 +11,11 @@ A local pause never closes the audio stream by itself.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import contextlib
 import os
 import re
 import time
-import wave
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -26,8 +24,8 @@ from typing import Any, Protocol
 from friday.audio.capture import AudioSubscription
 from friday.core import events
 from friday.core.env import require_key
-from friday.core.spans import TurnSpan, start_turn
-from friday.voice.wake import CHUNK_SAMPLES, PREROLL_SECONDS, SAMPLE_RATE, WakeDetection
+from friday.core.spans import TurnSpan
+from friday.voice.wake import SAMPLE_RATE, WakeDetection
 
 # FRIDAY's local VAD decides when a command is over. Keep Flux from splitting a
 # turn on a thinking pause; CloseStream still flushes EndOfTurn immediately.
@@ -81,7 +79,6 @@ class EndpointState(Enum):
     LISTENING = "listening"
     SPEAKING = "speaking"
     POSSIBLE_END = "possible_end"
-    WAITING_FOR_EOT = "waiting_for_eot"
     FINALIZED = "finalized"
 
 
@@ -216,8 +213,6 @@ class EndpointController:
             return self.on_speech(signal, now)
         if event.turn_event == "TurnResumed":
             return self.on_speech(SpeechSignal.RESUMED, now)
-        if event.turn_event == "EagerEndOfTurn" and self.pause_started_at is not None:
-            self.state = EndpointState.WAITING_FOR_EOT
         if event.turn_event == "EndOfTurn" or event.speech_final:
             return self.finalize("flux_eot", now)
         if event.utterance_end:
@@ -285,7 +280,6 @@ class TranscriptEvent:
     speech_final: bool = False
     utterance_end: bool = False
     turn_event: str | None = None
-    eot_confidence: float | None = None
     hard_stop: bool = False
 
 
@@ -296,7 +290,7 @@ def is_hard_stop_command(text: str) -> bool:
 
 
 # Flux sends an update every ~240 ms of audio. "Friday, stop playing music" read
-# as an exact "Friday, stop" for up to three of them (25 live clips, 2026-12-25).
+# as an exact "Friday, stop" for up to three of them.
 HARD_STOP_UPDATES = 4
 
 
@@ -337,9 +331,7 @@ class Transport(Protocol):
     def __aiter__(self) -> AsyncIterator[TranscriptEvent]: ...
 
 
-# Flux English hears the end of a request 0.1-0.7 s sooner than nova-3 (live,
-# 2026-12-25). Nova-3 is slightly more accurate: 11.1% WER against 12.9% on six
-# minutes of Indian-accented technical speech (2026-12-23).
+# Flux ends turns 0.1-0.7 s sooner than nova-3, which is slightly more accurate.
 DEFAULT_STT_MODEL = "flux-general-en"
 
 
@@ -374,11 +366,9 @@ class DeepgramTransport:
         api_key: str,
         *,
         model: str = DEFAULT_STT_MODEL,
-        sample_rate: int = SAMPLE_RATE,
         eot_timeout_ms: int = DEFAULT_EOT_TIMEOUT_MS,
         eot_threshold: float = DEFAULT_EOT_THRESHOLD,
         keyterm: list[str] | None = None,
-        extra_config: dict | None = None,
     ) -> None:
         from deepgram import AsyncDeepgramClient
 
@@ -400,10 +390,9 @@ class DeepgramTransport:
         self.config: dict = {
             "model": model,
             "encoding": "linear16",
-            "sample_rate": sample_rate,
+            "sample_rate": SAMPLE_RATE,
             **options,
             **({"keyterm": keyterm} if keyterm else {}),
-            **(extra_config or {}),
         }
         self._segments: list[str] = []  # finalized Nova segments of this turn
         self._turn_text = ""  # those segments plus the current Nova interim
@@ -459,7 +448,6 @@ class DeepgramTransport:
                     is_final=end_of_turn,
                     speech_final=end_of_turn,
                     turn_event=message.event,
-                    eot_confidence=getattr(message, "end_of_turn_confidence", None),
                 )
             )
         elif msg_type == "Results":
@@ -538,12 +526,10 @@ class FluxTransportPool:
         self,
         api_key: str,
         *,
-        ttl_seconds: float = WARM_SOCKET_TTL_SECONDS,
         transport_factory: Callable[..., DeepgramTransport] = DeepgramTransport,
         **config: Any,
     ) -> None:
         self._api_key = api_key
-        self._ttl = ttl_seconds
         self._transport_factory = transport_factory
         self._config = config
         self._warm_task: asyncio.Task | None = None
@@ -565,7 +551,7 @@ class FluxTransportPool:
         if task is not None:
             try:
                 transport, opened_at = await task
-                if transport.connected and time.monotonic() - opened_at <= self._ttl:
+                if transport.connected and time.monotonic() - opened_at <= WARM_SOCKET_TTL_SECONDS:
                     return transport
                 await transport.__aexit__(None, None, None)
             except Exception as exc:
@@ -608,10 +594,10 @@ class _FluxLease:
 class LocalVAD:
     """webrtcvad speech activity detector that preserves pause/resume state."""
 
-    def __init__(self, aggressiveness: int = VAD_AGGRESSIVENESS, silence_ms: int = 400) -> None:
+    def __init__(self, silence_ms: int = 400) -> None:
         import webrtcvad
 
-        self._vad = webrtcvad.Vad(aggressiveness)
+        self._vad = webrtcvad.Vad(VAD_AGGRESSIVENESS)
         self._silence_frames_needed = max(1, silence_ms // VAD_FRAME_MS)
         self._silence_run = 0
         self._heard_speech = False
@@ -697,12 +683,7 @@ async def run_utterance(
         nonlocal pending_audio
         try:
             async for chunk in audio_source():
-                raw_signal = vad.feed(chunk)
-                signal = (
-                    raw_signal
-                    if isinstance(raw_signal, SpeechSignal)
-                    else (SpeechSignal.PAUSE if raw_signal else SpeechSignal.NONE)
-                )
+                signal = vad.feed(chunk)
                 if transport is not None:
                     await transport.send_media(chunk)
                     pending_audio = True
@@ -716,8 +697,6 @@ async def run_utterance(
                     span.mark("speech_resumed")
                 if finalized.is_set():
                     return
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
             # Do not let a dead pump degrade into a silent empty turn: without
             # this the consumer just sees no transcript and FRIDAY appears to
@@ -746,8 +725,6 @@ async def run_utterance(
                 if reason is not None:
                     finalized.set()
                     return
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
             await out_queue.put(exc)
 
@@ -822,65 +799,6 @@ def _require_api_key() -> str:
     return require_key("DEEPGRAM_API_KEY")
 
 
-def _detection_from_wav(path: str, turn_id: str = "cli") -> WakeDetection:
-    """Build a WakeDetection-shaped handoff from a WAV file for --file testing:
-    the first PREROLL_SECONDS becomes `preroll`, the rest is queued as `live`."""
-    with wave.open(path, "rb") as w:
-        if w.getframerate() != SAMPLE_RATE or w.getsampwidth() != 2 or w.getnchannels() != 1:
-            raise ValueError(f"{path}: expected 16kHz mono 16-bit PCM")
-        raw = w.readframes(w.getnframes())
-    frame_bytes = CHUNK_SAMPLES * 2
-    chunks = [raw[i : i + frame_bytes] for i in range(0, len(raw), frame_bytes)]
-    preroll_chunks = max(1, int(PREROLL_SECONDS * SAMPLE_RATE) // CHUNK_SAMPLES)
-    preroll = b"".join(chunks[:preroll_chunks])
-    live: asyncio.Queue[bytes | None] = asyncio.Queue()
-    for chunk in chunks[preroll_chunks:]:
-        live.put_nowait(chunk)
-    live.put_nowait(None)
-    return WakeDetection(
-        model="cli-file",
-        score=1.0,
-        timestamp=time.time(),
-        turn_id=turn_id,
-        preroll=preroll,
-        preroll_samples=len(preroll) // 2,
-        preroll_seconds=(len(preroll) // 2) / SAMPLE_RATE,
-        live=live,
-    )
-
-
-async def _run_file(path: str, eot_timeout_ms: int) -> None:
-    api_key = _require_api_key()
-    detection = _detection_from_wav(path)
-    span = start_turn("reflex", turn_id=detection.turn_id)
-    async with DeepgramTransport(api_key, eot_timeout_ms=eot_timeout_ms) as transport:
-        async for event in run_utterance(detection, transport, span=span):
-            tag = "FINAL" if event.is_final else "interim"
-            print(f"[{tag}] {event.text}")
-    span.write()
-
-
-async def _run_live(eot_timeout_ms: int) -> None:
-    api_key = _require_api_key()
-    from friday.voice.wake import WakeWordDetector, capture_loop
-
-    detector = WakeWordDetector()
-
-    async def _handle(detection: WakeDetection) -> None:
-        span = start_turn("reflex", turn_id=detection.turn_id)
-        async with DeepgramTransport(api_key, eot_timeout_ms=eot_timeout_ms) as transport:
-            async for event in run_utterance(detection, transport, span=span):
-                tag = "FINAL" if event.is_final else "interim"
-                print(f"[{tag}] {event.text}")
-        detector.end_handoff()
-        span.write()
-
-    def _on_detection(detection: WakeDetection) -> None:
-        asyncio.create_task(_handle(detection))
-
-    await capture_loop(detector, _on_detection)
-
-
 async def endpoint_probe() -> int:
     """Capture and transcribe one turn with endpoint diagnostics, never Claude."""
     from friday.audio.capture import AudioCaptureService
@@ -924,29 +842,3 @@ async def endpoint_probe() -> int:
     print(f"pauses survived: {stats.resumed_pauses}")
     print(f"longest pause: {stats.longest_pause_ms} ms")
     return 0
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(prog="python -m friday.voice.stt")
-    parser.add_argument("--file", help="run a 16kHz mono 16-bit WAV through the full STT path")
-    parser.add_argument(
-        "--live",
-        action="store_true",
-        help="run live mic capture through the full STT path",
-    )
-    parser.add_argument("--eot-timeout-ms", type=int, default=DEFAULT_EOT_TIMEOUT_MS)
-    args = parser.parse_args()
-
-    if args.file:
-        asyncio.run(_run_file(args.file, args.eot_timeout_ms))
-        return 0
-    if args.live:
-        asyncio.run(_run_live(args.eot_timeout_ms))
-        return 0
-
-    parser.print_help()
-    return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

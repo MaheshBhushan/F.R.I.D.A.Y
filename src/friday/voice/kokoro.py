@@ -54,10 +54,6 @@ _model = None
 _model_lock = threading.Lock()
 
 
-def _fetch_command() -> str:
-    return "uv run python -m friday.voice.kokoro download"
-
-
 def _missing(directory: Path) -> list[Path]:
     return [p for p in (directory / MODEL_FILE, directory / VOICES_FILE) if not p.is_file()]
 
@@ -74,7 +70,8 @@ def load_model():
             if missing:
                 names = ", ".join(str(p) for p in missing)
                 raise RuntimeError(
-                    f"Kokoro model file(s) missing: {names}. Fetch them with: {_fetch_command()}"
+                    f"Kokoro model file(s) missing: {names}. Fetch them with: "
+                    "uv run python -m friday.voice.kokoro download"
                 )
             from kokoro_onnx import Kokoro
 
@@ -82,8 +79,8 @@ def load_model():
         return _model
 
 
-def download(dest: Path | str | None = None) -> list[Path]:
-    """Fetch any missing model files into `dest` (default KOKORO_DIR).
+def download() -> list[Path]:
+    """Fetch any missing model files into KOKORO_DIR.
 
     Each file streams to `<name>.part` and is renamed only when complete, so an
     interrupted download never leaves a truncated model that looks valid.
@@ -91,7 +88,7 @@ def download(dest: Path | str | None = None) -> list[Path]:
     """
     import httpx
 
-    directory = Path(dest) if dest is not None else KOKORO_DIR
+    directory = KOKORO_DIR
     directory.mkdir(parents=True, exist_ok=True)
     fetched: list[Path] = []
     for name in (MODEL_FILE, VOICES_FILE):

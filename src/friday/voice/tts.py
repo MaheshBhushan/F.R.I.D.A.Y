@@ -7,13 +7,9 @@ is a hard preempt: it drains the queued audio, cancels the in-flight
 synthesis, and cancels the upstream text stream itself -- not a graceful
 wind-down.
 
-Real synthesis targets Deepgram's Aura streaming TTS via `deepgram-sdk`'s
-`AsyncDeepgramClient.speak.v1.connect(...)` websocket (verified against the
-installed 7.7.0 package source: `deepgram/speak/v1/client.py` and
-`socket_client.py`), mirroring how `stt.py` uses
-`AsyncDeepgramClient.listen.v1.connect(...)`. Transport is injected via the
-same Protocol pattern `stt.py` uses for STT: `DeepgramSpeakTransport` (real)
-and `FakeSynthesisTransport` (tests), never branched on internally.
+Real transport: Deepgram Aura via `speak.v1.connect`. Transports are injected
+via Protocol (`DeepgramSpeakTransport`, `FakeSynthesisTransport`), never
+branched on internally.
 """
 
 from __future__ import annotations
@@ -22,11 +18,9 @@ import asyncio
 import contextlib
 import os
 import re
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Protocol
 
-from friday.core.env import require_key
 from friday.core.spans import TurnSpan
 from friday.voice import indicator
 
@@ -43,8 +37,6 @@ AUDIO_QUEUE_CHUNKS = 30_000 // CHUNK_MS
 # buffer, so the dots in "3.14" and "example.com" stay inside it. A buffer that
 # ends in "3." waits for the next token, which may be the decimals.
 _SENTENCE_RE = re.compile(r".*?[.!?]+(?:\s+|(?<!\d\.)$)", re.DOTALL)
-
-_DEFAULT_INTERRUPT_PHRASES = ("stop", "wait")
 
 
 def split_ready_sentences(buffer: str) -> tuple[list[str], str]:
@@ -94,18 +86,14 @@ class DeepgramSpeakTransport:
         api_key: str,
         *,
         model: str = DEFAULT_TTS_VOICE,
-        sample_rate: int = SAMPLE_RATE,
-        encoding: str = "linear16",
-        extra_config: dict | None = None,
     ) -> None:
         from deepgram import AsyncDeepgramClient
 
         self._client = AsyncDeepgramClient(api_key=api_key)
         self.config: dict = {
             "model": model,
-            "encoding": encoding,
-            "sample_rate": str(sample_rate),
-            **(extra_config or {}),
+            "encoding": "linear16",
+            "sample_rate": str(SAMPLE_RATE),
         }
         self._connect_cm = None
         self._connection = None
@@ -182,7 +170,7 @@ class SoundDeviceOutput:
             samplerate=sample_rate,
             channels=1,
             dtype="int16",
-            device=devices.output_device(),
+            device=devices.DEVICE,
         )
         self._stream.start()
 
@@ -222,34 +210,6 @@ class _Rechunker:
         return chunk
 
 
-class MicGate:
-    """Gates mic transcripts while TTS is speaking, admitting only
-    high-confidence interrupt phrases. Not full-duplex barge-in: while not
-    speaking, everything is admitted."""
-
-    def __init__(self, interrupt_phrases: tuple[str, ...] = _DEFAULT_INTERRUPT_PHRASES) -> None:
-        self._pattern = re.compile(
-            r"\b(" + "|".join(re.escape(p) for p in interrupt_phrases) + r")\b", re.IGNORECASE
-        )
-        self.speaking = False
-
-    def on_speech_start(self) -> None:
-        self.speaking = True
-
-    def on_speech_end(self) -> None:
-        self.speaking = False
-
-    def is_interrupt(self, text: str) -> bool:
-        return bool(self._pattern.search(text))
-
-    def should_admit(self, text: str) -> bool:
-        """Whether this transcript should reach the router: always when not
-        speaking, only a high-confidence interrupt phrase while speaking."""
-        if not self.speaking:
-            return True
-        return self.is_interrupt(text)
-
-
 class TTSSpeaker:
     """Sentence-streamed speaker: consumes a text stream, synthesizes and
     plays each sentence as soon as it's complete, and supports a hard
@@ -260,15 +220,10 @@ class TTSSpeaker:
         transport: SynthesisTransport,
         *,
         output: AudioOutput | None = None,
-        chunk_bytes: int = CHUNK_BYTES,
-        mic_gate: MicGate | None = None,
     ) -> None:
         self._transport = transport
         self._owns_output = output is None
         self._output = output if output is not None else SoundDeviceOutput()
-        self._chunk_bytes = chunk_bytes
-        self._mic_gate = mic_gate
-        self.chunk_ms = chunk_bytes / 2 / SAMPLE_RATE * 1000
 
         self._audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=AUDIO_QUEUE_CHUNKS)
         self._stop_event = asyncio.Event()
@@ -276,7 +231,6 @@ class TTSSpeaker:
         self._player_task: asyncio.Task | None = None
         self.is_speaking = False
         self.stopped = False
-        self.last_write_time: float | None = None
 
     async def speak(
         self,
@@ -304,8 +258,6 @@ class TTSSpeaker:
         self.stopped = False
         self.is_speaking = True
         indicator.set_state(indicator.State.TALKING)
-        if self._mic_gate is not None:
-            self._mic_gate.on_speech_start()
 
         self._gen_task = asyncio.create_task(
             self._generate(text_stream, span, queue, stop_event)
@@ -320,8 +272,6 @@ class TTSSpeaker:
             # In `finally` so a preempt or a synthesis error can't leave the
             # indicator stuck reading "talking" with nothing coming out.
             indicator.set_state(indicator.State.IDLE)
-            if self._mic_gate is not None:
-                self._mic_gate.on_speech_end()
             if self._owns_output:
                 self._output.close()
 
@@ -345,7 +295,7 @@ class TTSSpeaker:
         queue: asyncio.Queue[bytes | None],
         stop_event: asyncio.Event,
     ) -> None:
-        rechunker = _Rechunker(self._chunk_bytes)
+        rechunker = _Rechunker(CHUNK_BYTES)
         buffer = ""
         tts_started = False
         try:
@@ -407,28 +357,3 @@ class TTSSpeaker:
             if chunk is None or stop_event.is_set():
                 return
             await asyncio.to_thread(self._output.write, chunk)
-            self.last_write_time = time.perf_counter()
-
-
-def _require_api_key() -> str:
-    return require_key("DEEPGRAM_API_KEY")
-
-
-def main() -> int:
-    """Minimal smoke test: speak a fixed line via real Aura synthesis."""
-    api_key = _require_api_key()
-
-    async def _run() -> None:
-        async def _one_sentence() -> AsyncIterator[str]:
-            yield "This is a Friday TTS smoke test."
-
-        async with DeepgramSpeakTransport(api_key) as transport:
-            speaker = TTSSpeaker(transport)
-            await speaker.speak(_one_sentence())
-
-    asyncio.run(_run())
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

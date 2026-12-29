@@ -6,11 +6,6 @@ applet: an in-place ANSI status line on stderr, and a one-word state file at
 plasmoid, a tmux status segment) can poll without knowing anything about this
 process.
 
-Deliberately not a Qt/GTK tray icon: that needs its own event loop inside a
-process whose whole design is one asyncio loop, and it would be invisible on
-a headless or SSH-attached run. A state file is readable from everywhere,
-including the tests.
-
 Thread-safety matters here for one specific reason: playback state changes
 sit next to PortAudio callbacks, which run on the audio thread. Nothing in
 this module may be called FROM such a callback -- a file write there can
@@ -51,11 +46,11 @@ class State(Enum):
 # glyph, ANSI colour, label. The glyphs are filled/hollow rather than
 # colour-only so the state is still distinguishable on a mono terminal.
 _LOOK: dict[State, tuple[str, str, str]] = {
-    State.IDLE: ("○", "2", "idle"),          # hollow circle, dim
-    State.LISTENING: ("◉", "36", "listening"),  # fisheye, cyan
-    State.THINKING: ("◌", "33", "thinking"),    # dotted circle, yellow
-    State.TALKING: ("◆", "32", "talking"),      # filled diamond, green
-    State.SUSPENDED: ("⊘", "35", "mic paused"),  # slashed circle, magenta
+    State.IDLE: ("○", "2", "idle"),
+    State.LISTENING: ("◉", "36", "listening"),
+    State.THINKING: ("◌", "33", "thinking"),
+    State.TALKING: ("◆", "32", "talking"),
+    State.SUSPENDED: ("⊘", "35", "mic paused"),
 }
 
 _lock = threading.Lock()
@@ -130,9 +125,6 @@ def set_state(state: State, *, detail: str = "",
     global _state
     with _lock:
         _state = state
-        # FRIDAY_INDICATOR=0 suppresses the *rendering*, not the transition:
-        # `current()` and the observers stay truthful either way, so a headless
-        # gateway still reports state with the terminal line switched off.
         if _enabled():
             out = stream if stream is not None else sys.stderr
             if out.isatty():

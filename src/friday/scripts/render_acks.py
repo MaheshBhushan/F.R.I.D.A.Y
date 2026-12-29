@@ -1,26 +1,11 @@
 """Offline renderer for the pre-rendered acknowledgement bank (T4).
 
-This is a BUILD-TIME script, never run on the critical path. It produces
-src/friday/voice/acks/*.wav — short "Checking.", "On it." style phrases
-that ack.py plays straight from disk with zero synthesis at request time.
-
-Two engines:
-  - "aura": Deepgram Aura TTS, the intended production voice. Requires
-    DEEPGRAM_API_KEY. Not available yet (see project brief) - calling
-    this engine without the key exits with a clear, actionable message.
-  - "espeak-ng": offline fallback so the bank exists and is measurable
-    today. espeak-ng is a system package (not a Python/ML dependency);
-    installed via `pacman -S espeak-ng` on this machine, since neither
-    it nor pico2wave was present. Its native output is 22050Hz mono
-    16-bit PCM; we resample to TARGET_SAMPLE_RATE via ffmpeg (also
-    already on this machine) to match Aura's default WAV output format
-    (mono 16-bit linear PCM, 24000Hz) so the bank's format doesn't
-    change shape when the real key arrives.
-
-Every run writes a SOURCE marker file into the bank directory recording
-which engine produced the files, so it's unambiguous whether the bank
-is live (aura) or a stand-in (espeak-ng). Re-running with --engine aura
-overwrites placeholder files with real Aura audio.
+Build-time script, never run on the critical path. It writes
+src/friday/voice/acks/*.wav (mono 16-bit PCM, 24000Hz, Aura's WAV format) that
+ack.py plays straight from disk. `--engine aura` needs DEEPGRAM_API_KEY;
+`--engine espeak-ng` is an offline placeholder, resampled with ffmpeg to the
+same format. Every run writes a SOURCE marker naming the engine that rendered
+the bank.
 """
 
 from __future__ import annotations
@@ -60,8 +45,7 @@ PHRASES: dict[str, str] = {
 def _require_api_key() -> str:
     return require_key(
         "DEEPGRAM_API_KEY",
-        "Aura rendering needs it - export DEEPGRAM_API_KEY=<your key> and retry with "
-        "--engine aura. Until then, use --engine espeak-ng for a placeholder bank.",
+        "Aura rendering needs it - export DEEPGRAM_API_KEY=<your key> and run with --engine aura.",
     )
 
 

@@ -49,7 +49,7 @@ def record(path: Path, seconds: float) -> None:
 
     devices.apply()
     audio = sd.rec(int(seconds * wake.SAMPLE_RATE), samplerate=wake.SAMPLE_RATE,
-                   channels=1, dtype="int16", device=devices.input_device())
+                   channels=1, dtype="int16", device=devices.DEVICE)
     sd.wait()
     path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as w:
@@ -65,7 +65,7 @@ class Clip:
 
     `scores[speex][model]` are the raw per-frame model scores with Speex off
     or on, `vad[speex]` the gate score openWakeWord compares with
-    `vad_threshold` for each frame, and `levels` the RMS input level.
+    `vad_threshold` for each frame.
     """
 
     scores: dict[bool, dict[str, np.ndarray]]
