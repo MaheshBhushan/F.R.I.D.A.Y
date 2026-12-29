@@ -2,15 +2,8 @@
 __pycache__/
 *.pyc
 
-# Wake-word training artifacts. ~19GB: a 17GB precomputed negative-feature
-# dump, ~40k synthesised WAV clips, a second venv with CPU torch in it, and
-# the cloned sample generator. All of it is either downloadable or
-# regenerable by training/run.sh, and none of it belongs in git -- committing
-# the feature dump alone would make every future clone of this repo pay 17GB.
-#
-# The trained models themselves are NOT ignored: they live in
-# src/friday/models/*.onnx, are ~850KB each, and are the one artifact that
-# must ship with the code that loads them.
+# Wake-word training artifacts (~19GB, regenerable by training/run.sh).
+# Trained models in src/friday/models/*.onnx stay tracked: the code loads them.
 training/.venv-train/
 training/piper-sample-generator/
 training/data/
@@ -23,14 +16,12 @@ training/*.log
 # datasets/raw/ cannot be regenerated.
 tools/microwakeword/
 
-# Local working notes -- deliberately not published (see git history: a
-# previous HANDOUT.md was folded into README.md in 4b95490).
+# Local working notes, deliberately not published.
 HANDOUT.md
 
 # Local credentials
 .env
 .env.*
-!.env.example
 
 # Rust desktop app build output.
 desktop/target/

@@ -55,7 +55,7 @@ results become error outcomes in the tool loop. Cancellation propagates to the
 caller. Missing configuration or optional dependencies produce explicit errors.
 No live forecast service or credentials ship with FRIDAY.
 
-Turn records now include accumulated `durations_ns.llm_wait` and
+Turn records include accumulated `durations_ns.llm_wait` and
 `durations_ns.tools`. `llm_wait` measures time awaiting model stream events across
 every reasoning round. It excludes tools and time spent consuming tokens, such
 as speech playback. `tools` measures each concurrent tool round's wall time,

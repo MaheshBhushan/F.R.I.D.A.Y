@@ -429,7 +429,7 @@ The gateway binds to `127.0.0.1` by default and requires a token. The phone reac
 
 ```text
 src/friday/
-├── audio/       microphone priority and echo cancellation
+├── audio/       microphone priority
 ├── core/        supervision, events, and latency spans
 ├── gateway/     authenticated WebSocket control plane
 ├── tiers/       local state-query answering
@@ -501,7 +501,6 @@ the LLM.
 
 ```bash
 uv run pytest -q
-# 666 passed
 
 uv run python -m friday --selftest
 uv run friday smoke
@@ -517,7 +516,6 @@ External services are injected behind transport interfaces, so the automated sui
 - The optional Kokoro backend synthesizes a whole sentence before playing it, so a long first sentence delays first audio more than Aura's streamed output does.
 - On Gemini's free tier, Google may use prompts and responses to improve its products. Reasoning turns send machine state, recalled memory, tool output, screenshots, and staged diffs. Use a paid Gemini key or `FRIDAY_LLM_BACKEND=anthropic` for private material.
 - Playback interruption is wake-word based, not full duplex.
-- Echo-cancellation attenuation still needs a controlled hardware measurement.
 
 ## Author
 

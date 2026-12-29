@@ -35,8 +35,7 @@ FRIDAY publishes atomic active checkpoints when routing, model requests, or
 speech synthesis establish a response obligation. It updates them at response
 milestones and removes them after appending the final trace. A crashed process
 can leave a checkpoint so that its missing response remains visible. Final
-records override matching checkpoints. Existing recorded traces remain usable;
-older runtimes cannot expose a stalled turn before writing its final record.
+records override matching checkpoints.
 
 Replay any recorded JSONL file without modifying it:
 

@@ -12,12 +12,9 @@ dependencies = [
     "webrtcvad-wheels>=2.0.14",
     "anthropic>=1.0.0",
     "httpx>=0.28.1",
-    # Direct dependency of the gateway. It already arrives transitively via
-    # deepgram-sdk, but relying on that would let a Deepgram bump silently
-    # remove the control plane.
+    # gateway; imported directly
     "websockets>=12.0",
-    # Local Kokoro-82M TTS (replaces paid Aura). scipy is called directly for
-    # resampling 24 kHz -> 16 kHz; it was only transitive before.
+    # kokoro backend (optional at runtime); scipy resamples 24->16 kHz
     "kokoro-onnx>=0.6.1",
     "scipy>=1.13",
     "rich>=14",
@@ -46,7 +43,7 @@ dev = [
 
 [tool.ruff]
 line-length = 100
-extend-exclude = ["training"]
+extend-exclude = ["training", "tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -55,6 +52,3 @@ ignore = [
     "UP031",  # printf-style formatting is fine in test diagnostics
     "UP042",  # (str, Enum) -> StrEnum changes str() output that callers print
 ]
-
-[tool.ruff.lint.isort]
-known-first-party = ["friday"]
