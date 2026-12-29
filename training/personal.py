@@ -1,9 +1,8 @@
 """Turn the user's own wake recordings into training clips.
 
 `friday tune-wake record` leaves ~/.friday/wake-tune/{friday,hey_friday,
-background}.wav. Measured on those (2026-12-12), the synthetic-only models
-scored 0.00 on most of the user's real phrases: Piper voices did not cover his
-voice and room. This adds what they lacked.
+background}.wav. Synthetic-only models do not cover the user's real voice and
+room; this adds what they lack.
 
 - Each phrase is cut out with Silero VAD. The last `--holdout` phrases of
   each recording go to `positive_real_test/` untouched, so a model can be

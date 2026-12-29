@@ -39,20 +39,3 @@ TARGETS = {
         ],
     },
 }
-
-# Every phrase the generator has to synthesise, deduplicated across targets so
-# a shared adversarial ("hey frida" vs "frida") is not paid for twice.
-def all_phrases() -> dict:
-    out = {}
-    for name, spec in TARGETS.items():
-        out.setdefault(spec["phrase"], set()).add(f"{name}:positive")
-        for adv in spec["adversarial"]:
-            out.setdefault(adv, set()).add(f"{name}:adversarial")
-    return out
-
-
-if __name__ == "__main__":
-    phrases = all_phrases()
-    print(f"{len(phrases)} distinct phrases")
-    for name, spec in TARGETS.items():
-        print(f"  {name}: 1 positive + {len(spec['adversarial'])} adversarial")

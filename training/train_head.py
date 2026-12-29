@@ -76,25 +76,14 @@ def stream_hours(stream: np.ndarray) -> float:
 
 def sample_windows(stream: np.ndarray, count: int, rng: np.random.Generator
                    ) -> np.ndarray:
-    """Draw `count` random 16-embedding windows from a negative feature array.
+    """Draw `count` random windows from the pre-windowed negatives.
 
-    openWakeWord ships its precomputed negatives already windowed as
-    (N, EMBEDDINGS, EMBEDDING_DIM) -- each row is an independent window, not a
-    frame in a continuous stream. Slicing 16 *rows* out of that yields
-    (16, 16, 96) and fails to broadcast. Handle both layouts: sample rows when
-    pre-windowed, cut windows when flat.
+    openWakeWord ships them as (N, EMBEDDINGS, EMBEDDING_DIM): each row is an
+    independent window, not a frame in a continuous stream.
     """
-    if stream.ndim == 3:
-        idx = rng.integers(0, stream.shape[0], size=count)
-        idx.sort()  # keep the mmap read roughly sequential
-        return np.asarray(stream[idx], dtype=np.float32)
-
-    limit = stream.shape[0] - EMBEDDINGS
-    starts = rng.integers(0, limit, size=count)
-    out = np.empty((count, EMBEDDINGS, EMBEDDING_DIM), dtype=np.float32)
-    for i, start in enumerate(starts):
-        out[i] = stream[start:start + EMBEDDINGS]
-    return out
+    idx = rng.integers(0, stream.shape[0], size=count)
+    idx.sort()  # keep the mmap read roughly sequential
+    return np.asarray(stream[idx], dtype=np.float32)
 
 
 def contiguous_windows(stream: np.ndarray, stride: int = 1) -> np.ndarray:
@@ -103,9 +92,6 @@ def contiguous_windows(stream: np.ndarray, stride: int = 1) -> np.ndarray:
     Random sampling would under-count: false accepts cluster around particular
     sounds, and skipping windows means skipping exactly the ones that fire.
     """
-    if stream.ndim == 3:  # already windowed (see sample_windows)
-        return np.asarray(stream[::stride], dtype=np.float32)
-
     n = (stream.shape[0] - EMBEDDINGS) // stride
     out = np.empty((n, EMBEDDINGS, EMBEDDING_DIM), dtype=np.float32)
     for i in range(n):
@@ -120,7 +106,7 @@ def false_accepts_per_hour(model: nn.Module, windows: np.ndarray,
 
     A run of at least `hits` consecutive windows over the threshold is one
     wake, however long it lasts. Counting every window, as this did before,
-    overstated a model with sustained detections 2-4x.
+    overstated a model with sustained detections.
     """
     model.eval()
     scores = np.concatenate([
@@ -148,9 +134,8 @@ def export_onnx(model: nn.Module, path: Path) -> None:
     """Export with a fixed [1, 16, 96] input, matching the shipped models.
 
     Batch stays 1 rather than dynamic: openWakeWord feeds exactly one window
-    per frame, and a dynamic axis here has been observed to change which
-    onnxruntime kernels get selected -- for a model this small that is pure
-    downside.
+    per frame, and a dynamic axis can change which onnxruntime kernels are
+    selected.
     """
     model.eval()
     dummy = torch.zeros(1, EMBEDDINGS, EMBEDDING_DIM)
@@ -192,7 +177,7 @@ def main() -> int:
                     help="share of each positive batch drawn from the user's "
                          "own recordings (positive_real). Off by default: with "
                          "7 phrases at 1/3, false wakes rose from 2.4 to 27 "
-                         "an hour (2026-12-12). Worth retrying with many more.")
+                         "an hour. Worth retrying with many more.")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
@@ -205,13 +190,10 @@ def main() -> int:
     def load_group(name: str) -> "tuple[np.ndarray, np.ndarray]":
         """(batch-path, streaming-path) features for one group.
 
-        Both are needed. Streaming is the space inference actually runs in --
-        training on batch features alone produced a head that scored 0.94
-        offline and fired 0/20 through Model.predict. Batch is kept because the
-        precomputed 2000-hour negatives were built that way: if positives moved
-        to streaming while negatives stayed batch, the head could separate them
-        on the extraction artefact rather than on the phrase, which is the same
-        failure wearing a different hat.
+        Both are needed. Streaming is the space inference runs in (see
+        features._stream_shard). Batch is kept because the precomputed
+        negatives were built that way: if positives were streaming-only the
+        head could separate them on the extraction artefact, not the phrase.
         """
         empty = np.zeros((0, EMBEDDINGS, EMBEDDING_DIM), dtype=np.float32)
         b = feat / f"{name}.npy"
@@ -247,8 +229,6 @@ def main() -> int:
     print(f"real voice       {pos_real.shape}")
 
     stream = np.load(args.negatives, mmap_mode="r")
-    if stream.dtype != np.float32:
-        print(f"negative stream dtype {stream.dtype}; casting per batch")
     print(f"negative stream  {stream.shape} "
           f"({stream_hours(stream):.0f} hours)")
     neg_pool = sample_windows(stream, args.negative_pool, rng)
@@ -276,9 +256,7 @@ def main() -> int:
     n_neg = args.batch_size - n_pos - n_adv
 
     # Every evaluated checkpoint, so selection is a decision over the whole
-    # curve rather than a running minimum. The old running-minimum form
-    # (`fp < best`) could not upgrade recall on a tie and shipped a strictly
-    # dominated checkpoint: same false-accept rate, 15 points less recall.
+    # curve: a running minimum cannot upgrade recall on a tie.
     history: list[dict] = []
     states: dict[int, dict] = {}
     for step in range(1, args.steps + 1):

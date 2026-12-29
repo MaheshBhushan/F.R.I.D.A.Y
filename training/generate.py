@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -66,7 +65,6 @@ def generate(phrase: str, count: int, out_dir: Path, batch_size: int = 16) -> in
 
 
 def main() -> int:
-    sys.path.insert(0, str(HERE))
     from phrases import TARGETS
 
     ap = argparse.ArgumentParser()

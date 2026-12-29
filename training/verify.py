@@ -21,8 +21,6 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 CHUNK = 1280
 LEAD_SILENCE = 32000    # 2s, so the model has a full window of context before
                         # the phrase, as it would mid-conversation

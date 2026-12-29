@@ -6,9 +6,8 @@ sounds: the trained head is only valid for the exact features it saw, and a
 subtly different mel scale or frame hop produces a model that scores well in
 training and never fires in the room.
 
-Window arithmetic, measured rather than assumed (see the shape probe in the
-session log): the embedding model consumes 76 mel frames with a stride of 8, so
-N embeddings need 76 + (N-1)*8 mel frames. The wake models take [1, 16, 96],
+Window arithmetic: the embedding model consumes 76 mel frames with a stride
+of 8, so N embeddings need 76 + (N-1)*8 mel frames. The wake models take [1, 16, 96],
 and 2.00s of 16kHz audio yields exactly 16 embeddings. Hence CLIP_SECONDS.
 """
 
@@ -17,7 +16,6 @@ from __future__ import annotations
 import argparse
 import os
 import random
-import sys
 import wave
 import zlib
 from pathlib import Path
@@ -79,14 +77,12 @@ def _place(audio: np.ndarray, rng: random.Random) -> np.ndarray:
 
 
 # Room sound laid under every training window. A real microphone never
-# delivers exact zeros, and heads trained on zero-padded clips learned the
-# zeros: measured 2026-12-12, the shipped friday head caught 10/10 of the
-# user's phrases padded with zeros and 6/10 padded with his room tone (RMS 78).
+# delivers exact zeros, and a head trained on zero-padded clips learns the
+# zeros and misses phrases padded with real room tone.
 NOISE_PATH = Path.home() / ".friday" / "wake-tune" / "background.wav"
 _NOISE: dict[str, "np.ndarray | None"] = {}
 # Frames of the room recording with a VAD score under this are room tone.
-# Speech under every positive taught the head "someone is talking": with the
-# whole recording (22% speech) as noise, 26 false wakes an hour.
+# Speech under every positive teaches the head "someone is talking".
 ROOM_TONE_VAD = 0.1
 
 
@@ -136,9 +132,7 @@ def _stream_shard(job: tuple) -> np.ndarray:
     melspectrograms differently when streaming than when embedding a whole clip
     -- its own docstring calls the difference "slight numerical issues" -- and a
     head trained on `embed_clips` output scored 0.94 recall offline while firing
-    0/20 through `Model.predict`. Measured max-abs feature difference was 29.5
-    against a feature std of 16.7: the same audio, far outside the distribution
-    the head was fitted on.
+    0/20 through `Model.predict`.
 
     Clips are fed back to back through ONE AudioFeatures with a silence gap
     rather than resetting per clip: reset() re-embeds 4s of random audio, which
@@ -151,11 +145,10 @@ def _stream_shard(job: tuple) -> np.ndarray:
     af = AudioFeatures()
     rng = random.Random(seed)
     silence = np.zeros(GAP_SAMPLES, dtype=np.int16)
-    out, skipped = [], 0
+    out = []
     for path in paths:
         audio = _read_wav(Path(path))
         if audio is None or audio.size == 0:
-            skipped += 1
             continue
         placed = _room(_place(audio, rng), rng, noise_path)
         for chunk in (_room(silence, rng, noise_path), placed):
@@ -232,7 +225,6 @@ def compute(paths: list, batch_size: int = 64, seed: int = 0,
 
 
 def main() -> int:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
     ap = argparse.ArgumentParser()
     ap.add_argument("--clips", default="clips")
     ap.add_argument("--out", default="features")
