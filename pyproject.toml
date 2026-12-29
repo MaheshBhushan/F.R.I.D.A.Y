@@ -46,7 +46,7 @@ dev = [
 
 [tool.ruff]
 line-length = 100
-extend-exclude = ["training", "tools"]
+extend-exclude = ["training"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
