@@ -24,9 +24,7 @@ Documentation=file:@ROOT_URI@/GOLIVE.md
 # PipeWire is reached over the session socket, so starting before it is up just
 # produces a failed capture open and a restart loop.
 After=pipewire.service pipewire-pulse.service
-# The project lives on a removable NTFS volume, so the mount is a hard
-# prerequisite: without it ExecStart's interpreter does not exist and systemd
-# retries until the crash-loop brake trips.
+# The project lives on a removable volume; ExecStart's interpreter needs it.
 RequiresMountsFor="@ROOT@"
 Wants=pipewire.service
 # StartLimit* belong to [Unit], not [Service] -- systemd silently ignores them
@@ -37,21 +35,13 @@ StartLimitBurst=10
 [Service]
 Type=simple
 
-# NOT EnvironmentFile=. That directive cannot parse `export KEY=value`, which
-# is the format ~/.friday/env uses -- systemd reads the variable name as
-# "export KEY" and silently drops it, so the daemon started with no
-# credentials and the only symptom was voice_loop=false. The app loads the
-# file itself at startup instead (see _load_credentials), which also keeps
-# `friday start` and `systemctl start` behaving identically.
-#
-# Environment= is likewise wrong for secrets: those values are readable via
-# `systemctl show` by anything that can query the bus.
+# NOT EnvironmentFile=: it cannot parse `export KEY=value`, the format of
+# ~/.friday/env. The app loads the file itself (core.env.load_credentials).
+# Environment= is wrong for secrets: it is readable via `systemctl show`.
 
 # No tty under systemd, so the ANSI status line has nothing to draw on. The
 # state file and the gateway's state.changed events still work -- the indicator
 # reports through those regardless of this setting.
-# Not a secret, so Environment= is fine here (see the note above: it is only
-# wrong for values that must not be world-readable via the unit properties).
 Environment=FRIDAY_WAKE_MODEL=friday,hey_friday
 Environment=FRIDAY_INDICATOR=0
 Environment=PYTHONUNBUFFERED=1
@@ -62,30 +52,13 @@ ExecStart="@ROOT@/.venv/bin/python" -m friday
 # Prove it is actually serving before systemd calls the start a success. A
 # process that booted but cannot answer health is not "running" in any sense
 # the user cares about.
-# --wait is essential, not cautious. Under Type=simple, systemd runs
-# ExecStartPost the moment ExecStart forks -- seconds before the gateway binds
-# its port. Without it, every start failed its own readiness check and
-# Restart=always turned that into a crash loop.
+# --wait: under Type=simple, ExecStartPost runs when ExecStart forks, before
+# the gateway binds its port.
 ExecStartPost="@ROOT@/.venv/bin/python" -m friday.gateway --smoke --wait 60
-
-# Sweep a leftover module-echo-cancel after the process is gone, unless it
-# stopped cleanly. The in-process cleanup handles the normal case, but it
-# cannot run at all if the daemon was SIGKILLed, and it can be abandoned by the
-# bounded shutdown drain if a task refuses to stop (the app then exits 1). A
-# leaked module renumbers every other application's capture device list --
-# that is what silently cost Chrome its microphone. Skipped on SERVICE_RESULT
-# =success because the sweep's Python startup was a third of every stop.
-# `-` prefix: a failed sweep must not make `systemctl stop` report failure.
-ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || exec "$$0" reap --quiet' "@ROOT@/.venv/bin/friday"
 
 Restart=always
 RestartSec=3
-# Ten restarts inside five minutes means it is crash-looping, not recovering.
-# Give up loudly rather than hammering the audio device forever.
-# SIGINT rather than SIGTERM: the app installs a handler that sets the stop
-# event, which unwinds the capture stream and releases the microphone. A hard
-# kill can leave the echo-cancel module loaded, and a leaked virtual source
-# renumbers everyone else's device list -- the bug that broke Chrome.
+# SIGINT, not SIGTERM: the app's handler releases the microphone.
 KillSignal=SIGINT
 TimeoutStopSec=15
 

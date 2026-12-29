@@ -79,9 +79,7 @@ def test_unknown_app_is_p3_and_still_preempts():
 
 
 def test_dictation_apps_outrank_the_p3_default():
-    # VoiceWin was silently landing in the P3 default. That still preempted
-    # FRIDAY, so nothing looked broken -- but it ranked a live dictation take
-    # below an idle browser tab. Pin the tier so it cannot drift back.
+    # Dictation apps are P2: the P3 default would rank a live take below an idle tab.
     for name in ("voicewin", "nerd-dictation"):
         assert prio.priority_of(name, name) == prio.Priority.P2_RECORDING
 
@@ -185,15 +183,8 @@ def test_full_preempt_and_resume_cycle():
 
 
 def test_detector_is_armed_on_the_very_first_stream_not_just_on_resume():
-    """The first capture stream must arm the wake warmup too.
-
-    Regression: on_open did not exist, and begin_stream() was reached only via
-    the preemption path. So the first stream of the process -- the one that
-    drops its second frame, which openWakeWord scores as a wake word about a
-    second later -- ran unguarded, and FRIDAY answered a phantom on every
-    single startup. Only visible once the gateway could report turn counts
-    during silence.
-    """
+    """The first stream must arm the wake warmup: it drops its second frame,
+    which openWakeWord scores as a wake word."""
     opens: list[str] = []
     opener, _log = _capture()
     manager = _manager(lambda: "", opener,

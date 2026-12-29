@@ -121,16 +121,9 @@ def test_stop_delegates_to_systemctl_and_sends_no_signals(monkeypatch):
 
 # -------------------------------------------------------------------- stop
 
-def test_stop_escalates_and_reaps_on_a_signal_deaf_daemon(monkeypatch):
-    """SIGINT, then SIGTERM, then SIGKILL -- and clean up after a hard kill.
-
-    A daemon killed before it could unwind never released its echo-cancel
-    module, and a leaked virtual source renumbers every other application's
-    capture device list. That surfaces hours later in an unrelated app with no
-    visible link to FRIDAY, so the crash path repairs it here.
-    """
+def test_stop_escalates_on_a_signal_deaf_daemon(monkeypatch):
+    """SIGINT, then SIGTERM, then SIGKILL."""
     sent: list[int] = []
-    reaped: list[int] = []
 
     monkeypatch.setattr(daemon, "unit_installed", lambda: False)
     monkeypatch.setattr(daemon, "read_pid", lambda: 4242)
@@ -139,28 +132,10 @@ def test_stop_escalates_and_reaps_on_a_signal_deaf_daemon(monkeypatch):
     # Deaf to everything except SIGKILL.
     monkeypatch.setattr(daemon, "_wait_gone",
                         lambda pid, timeout: sent[-1] == signal.SIGKILL)
-    monkeypatch.setattr(daemon, "reap_echo_cancel",
-                        lambda: (reaped.append(1), 1)[1])
 
     ok, note = daemon.stop()
     assert ok
     assert sent == [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
-    assert reaped, "a hard kill must trigger echo-cancel cleanup"
-    assert "cleaned up 1 leaked echo-cancel module" in note
-
-
-def test_graceful_stop_does_not_reap_anything(monkeypatch):
-    # The daemon unwound on its own, so it already released the module. Reaping
-    # here could unload one a *different* process had just loaded.
-    monkeypatch.setattr(daemon, "unit_installed", lambda: False)
-    monkeypatch.setattr(daemon, "read_pid", lambda: 4242)
-    monkeypatch.setattr(daemon, "_clear_pid", lambda: None)
-    monkeypatch.setattr(os, "kill", lambda pid, sig: None)
-    monkeypatch.setattr(daemon, "_wait_gone", lambda pid, timeout: True)
-    monkeypatch.setattr(daemon, "reap_echo_cancel",
-                        lambda: pytest.fail("must not reap after a clean stop"))
-    ok, note = daemon.stop()
-    assert ok and note == "stopped"
 
 
 def test_stop_when_not_running_is_success_not_an_error(monkeypatch):
@@ -267,10 +242,6 @@ def test_render_unit_fills_placeholders_and_survives_spaces():
     """The template must not leak a literal @ROOT@ into systemd, and a checkout
     on a path with spaces (the original lives on 'New Volume1') needs the
     quoted Exec* lines plus a %%-escaped Documentation URI."""
-    from pathlib import Path
-
-    from friday import cli
-
     template = (Path(__file__).resolve().parent.parent / "deploy" / "friday.service").read_text()
     root = Path("/run/media/me/New Volume1/friday")
     unit = cli.render_unit(template, root)
@@ -281,10 +252,6 @@ def test_render_unit_fills_placeholders_and_survives_spaces():
 
 
 def test_render_unit_rejects_template_without_placeholder():
-    import pytest
-
-    from friday import cli
-
     with pytest.raises(ValueError):
         cli.render_unit("[Service]\nExecStart=/usr/bin/true\n", Path("/x"))
 

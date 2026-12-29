@@ -34,37 +34,20 @@ from pathlib import Path
 from rich_argparse import RichHelpFormatter
 
 from friday import daemon, ui
+from friday.core import logfmt
 from friday.core.paths import ENV_PATH, PROJECT_ROOT
-
-GREEN, RED, YELLOW, DIM, RESET = (
-    "\033[32m",
-    "\033[31m",
-    "\033[33m",
-    "\033[2m",
-    "\033[0m",
-)
-
-
-def _colour(enabled: bool):
-    if enabled:
-        return GREEN, RED, YELLOW, DIM, RESET
-    return "", "", "", "", ""
-
-
-def _tty() -> bool:
-    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+from friday.core.shell import run_stdout
 
 
 def _dim(text: str) -> str:
-    _, _, _, d, x = _colour(_tty())
-    return f"{d}{text}{x}"
+    return f"{logfmt.DIM}{text}{logfmt.RESET}" if logfmt.enabled() else text
 
 
 def _mark(good: bool | None) -> str:
-    g, r, y, _, x = _colour(_tty())
-    if good is None:
-        return f"{y}·{x}"
-    return f"{g}✓{x}" if good else f"{r}✗{x}"
+    glyph, colour = ("·", "yellow") if good is None else ("✓", "green") if good else ("✗", "red")
+    if not logfmt.enabled():
+        return glyph
+    return f"{logfmt._COLORS[colour]}{glyph}{logfmt.RESET}"
 
 
 # --------------------------------------------------------------- lifecycle
@@ -286,8 +269,6 @@ def _tail(*, follow: bool, lines: int) -> int:
     ANSI escapes committed there would follow the line through every later
     `grep` and `journalctl --grep`.
     """
-    from friday.core import logfmt
-
     cmd = _log_command(follow=follow, lines=lines)
     if cmd is None:
         print(f"no log yet at {daemon.LOG_PATH}", file=sys.stderr)
@@ -334,28 +315,11 @@ def cmd_logs(args: argparse.Namespace) -> int:
         return 0
 
 
-def cmd_reap(args: argparse.Namespace) -> int:
-    """Unload a leftover echo-cancel module. Used by the unit's ExecStopPost.
-
-    Exists as a subcommand rather than an inline `python -c` in the unit
-    because systemd's parser does not survive the nested quoting that would
-    need, and a mis-parsed ExecStopPost fails silently -- leaving exactly the
-    leak this is here to prevent.
-    """
-    freed = daemon.reap_echo_cancel()
-    if freed:
-        print(f"{_mark(True)} freed {freed} leaked echo-cancel module{'s' if freed != 1 else ''}")
-    elif not getattr(args, "quiet", False):
-        print(f"{_mark(True)} nothing to reap")
-    return 0
-
-
 def _wake_env() -> None:
     """Give a wake diagnostic the daemon's wake settings.
 
     The daemon reads FRIDAY_WAKE_* from ~/.friday/env and from its unit's
-    Environment= (where FRIDAY_WAKE_MODEL lives), the unit winning. Without
-    this, `hear` tested `alexa` while she listened for `friday`.
+    Environment= (where FRIDAY_WAKE_MODEL lives), the unit winning.
     """
     from friday.core.env import load_env_file
 
@@ -481,26 +445,15 @@ def cmd_endpoint_test(args: argparse.Namespace) -> int:
 
 def _call(method: str, params: dict | None = None, timeout: float = 120.0) -> dict | None:
     """One gateway call. None on any failure -- callers report their own errors."""
-    from friday.gateway.client import GatewayClient
-
-    async def _run() -> dict | None:
-        client = GatewayClient()
-        try:
-            await asyncio.wait_for(client.open(), timeout=5.0)
-            reply = await client.connect(name="friday-cli")
-            if not reply.get("ok"):
-                return None
-            reply = await client.request(method, params or {}, timeout=timeout)
-            return reply.get("result") if reply.get("ok") else {"__error__": reply.get("error", {})}
-        except Exception:  # noqa: BLE001
-            return None
-        finally:
-            await client.close()
+    from friday.gateway.client import call
 
     try:
-        return asyncio.run(_run())
+        _, reply = asyncio.run(call(method, params, open_timeout=5.0, timeout=timeout))
     except Exception:  # noqa: BLE001
         return None
+    if reply is None:
+        return None
+    return reply.get("result") if reply.get("ok") else {"__error__": reply.get("error", {})}
 
 
 def _require_running() -> bool:
@@ -587,8 +540,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         sections[-1][1].append((good, label, note))
 
     with ui.spinner("running checks…"):
-        # Needed before the audio checks: whether a loaded echo-cancel module
-        # is correct or a leak depends entirely on whether FRIDAY is running.
         st = daemon.status()
 
         section("credentials")
@@ -616,31 +567,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
             muted = _run_ok(["pactl", "get-source-mute", default_source])
             check("default source unmuted", muted == "Mute: no", muted or "")
-        # Counted in Python, not with `grep -c`: grep exits 1 when the count is
-        # zero, so _run_ok() returned None for the healthy case and the check
-        # reported a leak precisely when there wasn't one.
-        modules = _run_ok(["pactl", "list", "short", "modules"])
-        loaded = modules is not None and "module-echo-cancel" in modules
-        # A lingering echo-cancel module renumbers every application's device
-        # list, which is what silently broke Chrome and VoiceWin for nine days.
-        # But FRIDAY loads it on demand herself, so it is only a *leak* when she
-        # is not running -- flagging her own working module would train the
-        # user to ignore this line, which is worse than not checking at all.
-        if st.running:
-            check(
-                "echo-cancel module",
-                None if loaded else True,
-                "loaded on demand by friday (expected)" if loaded else "not currently needed",
-            )
-        else:
-            check(
-                "no leaked echo-cancel module",
-                not loaded,
-                ""
-                if not loaded
-                else "friday is stopped, so this is a leak — unload it: "
-                "pactl unload-module module-echo-cancel",
-            )
 
         section("gateway")
         from friday.gateway.auth import TOKEN_PATH as token
@@ -700,11 +626,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _run_ok(cmd: list[str]) -> str | None:
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip() if result.returncode == 0 else None
+    out = run_stdout(cmd, 5.0)
+    return None if out is None else out.strip()
 
 
 # ----------------------------------------------------------------- install
@@ -929,10 +852,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("uninstall", help="remove the systemd user unit")
     p.set_defaults(func=cmd_uninstall)
 
-    p = sub.add_parser("reap", help="unload a leaked echo-cancel module")
-    p.add_argument("--quiet", "-q", action="store_true")
-    p.set_defaults(func=cmd_reap)
-
     p = sub.add_parser("hear", help="live mic probe: input level + wake score")
     p.add_argument("--seconds", type=float, default=20.0)
     p.add_argument("--threshold", type=float, default=None)
@@ -1001,7 +920,3 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except KeyboardInterrupt:
         return 130
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

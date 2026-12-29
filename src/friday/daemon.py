@@ -157,26 +157,15 @@ def health(timeout: float = HEALTH_TIMEOUT_S) -> dict | None:
     Deliberately returns None rather than raising: every caller here treats an
     unreachable gateway as one signal among several, not an error.
     """
-    from friday.gateway.client import GatewayClient
-
-    async def _probe() -> dict | None:
-        client = GatewayClient()
-        try:
-            await asyncio.wait_for(client.open(), timeout=timeout)
-            reply = await client.connect(name="friday-cli")
-            if not reply.get("ok"):
-                return {"ok": False, "error": reply.get("error", {})}
-            reply = await client.request("health", timeout=timeout)
-            return reply.get("result") if reply.get("ok") else None
-        except Exception:  # noqa: BLE001 - unreachable is a normal answer here
-            return None
-        finally:
-            await client.close()
+    from friday.gateway.client import call
 
     try:
-        return asyncio.run(_probe())
-    except Exception:  # noqa: BLE001
+        hello, reply = asyncio.run(call("health", open_timeout=timeout, timeout=timeout))
+    except Exception:  # noqa: BLE001 - unreachable is a normal answer here
         return None
+    if reply is None:
+        return {"ok": False, "error": hello.get("error", {})}
+    return reply.get("result") if reply.get("ok") else None
 
 
 def _systemd_pid() -> int | None:
@@ -222,7 +211,7 @@ def status() -> Status:
 
 # ------------------------------------------------------------------- start
 
-def start(*, wait: bool = True, timeout: float = START_TIMEOUT_S) -> Status:
+def start(*, timeout: float = START_TIMEOUT_S) -> Status:
     """Bring the daemon up, or return the status of the one already running.
 
     Idempotent on purpose: `friday start` twice must not produce two daemons
@@ -243,8 +232,6 @@ def start(*, wait: bool = True, timeout: float = START_TIMEOUT_S) -> Status:
     else:
         _spawn()
 
-    if not wait:
-        return status()
     return _await_healthy(timeout)
 
 
@@ -261,12 +248,8 @@ def _spawn() -> int:
     log.write(f"\n=== friday start {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n"
               .encode())
     env = dict(os.environ)
-    # Load credentials ourselves rather than inheriting whatever the invoking
-    # shell happened to have. Requiring `source ~/.friday/env` before
-    # `friday start` is a footgun: the daemon comes up, reports healthy, and
-    # the voice loop is silently down -- which is exactly what happened the
-    # first time this was run from a fresh terminal. Existing values win, so an
-    # explicit override on the command line still takes precedence.
+    # Load credentials here, not from the invoking shell. Existing values win,
+    # so an explicit override on the command line still takes precedence.
     for key, value in load_env_file().items():
         env.setdefault(key, value)
     # No tty for a detached daemon, so the ANSI status line has nothing to draw
@@ -277,12 +260,7 @@ def _spawn() -> int:
         [sys.executable, "-m", "friday"],
         stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
         start_new_session=True, env=env,
-        # Pinned, and pinned to the same directory the systemd unit uses.
-        # State queries like "what branch am i on" are answered relative to the
-        # daemon's cwd, so inheriting the launching shell's directory made the
-        # answer depend on where you happened to be standing -- and starting
-        # from $HOME put her outside any repo at all. Behaviour must not differ
-        # between `friday start` and `systemctl start`.
+        # Same cwd as the systemd unit: state queries are relative to it.
         cwd=str(PROJECT_ROOT),
     )
     _write_pid(proc.pid)
@@ -315,10 +293,7 @@ def _await_healthy(timeout: float) -> Status:
 def stop(*, timeout: float = STOP_TIMEOUT_S) -> tuple[bool, str]:
     """Shut the daemon down gracefully, escalating only if it refuses.
 
-    SIGINT first, always. The app's handler unwinds the capture stream and
-    releases the microphone; a hard kill can leave the echo-cancel module
-    loaded, and a leaked virtual source renumbers every other application's
-    device list. That is the bug that silently broke Chrome for nine days.
+    SIGINT first, always: the app's handler releases the microphone.
     """
     who = supervisor()
     if who is Supervisor.SYSTEMD:
@@ -343,18 +318,6 @@ def stop(*, timeout: float = STOP_TIMEOUT_S) -> tuple[bool, str]:
         if _wait_gone(pid, timeout if sig is signal.SIGINT else 5.0):
             _clear_pid()
             note = "stopped" if sig is signal.SIGINT else f"stopped after {label}"
-            if sig is not signal.SIGINT:
-                # A daemon that did not unwind cleanly never ran its own
-                # cleanup, so do it here. Telling the user to go and unload a
-                # module by hand is not a fix: a leaked echo-cancel source
-                # renumbers every application's capture device list, and the
-                # symptom shows up hours later in an unrelated app with no
-                # visible connection to FRIDAY. Repair it now, while the cause
-                # is still obvious.
-                freed = reap_echo_cancel()
-                if freed:
-                    note += f" (cleaned up {freed} leaked echo-cancel module"
-                    note += "s)" if freed > 1 else ")"
             return True, note
 
     return False, f"pid {pid} survived SIGKILL"
@@ -378,44 +341,3 @@ def restart(*, timeout: float = START_TIMEOUT_S) -> Status:
     if not ok:
         return Status(False, False, None, supervisor(), detail=f"stop failed: {note}")
     return start(timeout=timeout)
-
-
-# ------------------------------------------------------- crash-path cleanup
-
-def reap_echo_cancel() -> int:
-    """Unload any leftover echo-cancel module. Returns how many were freed.
-
-    Only ever called when FRIDAY did not exit cleanly. Safe to call when there
-    is nothing to do, and deliberately narrow: it matches the module by name
-    rather than tracking an id, because the id is lost precisely in the case
-    that matters -- the process was killed before it could record anything.
-
-    The blast radius is acceptable because FRIDAY is the only thing on this
-    machine that loads module-echo-cancel at runtime; a config-loaded one lives
-    in the PipeWire config directory and is not visible to `pactl unload`.
-    """
-    try:
-        listing = subprocess.run(["pactl", "list", "short", "modules"],
-                                 capture_output=True, text=True,
-                                 timeout=5.0, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return 0
-    if listing.returncode != 0:
-        return 0
-
-    freed = 0
-    for line in listing.stdout.splitlines():
-        if "module-echo-cancel" not in line:
-            continue
-        module_id = line.split("\t", 1)[0].strip()
-        if not module_id.isdigit():
-            continue
-        try:
-            result = subprocess.run(["pactl", "unload-module", module_id],
-                                    capture_output=True, timeout=5.0, check=False)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if result.returncode == 0:
-            freed += 1
-    return freed
-

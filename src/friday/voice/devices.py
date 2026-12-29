@@ -8,14 +8,10 @@ selects one. Input remains pinned to the laptop microphone when available.
 from __future__ import annotations
 
 import os
-import subprocess
-from dataclasses import dataclass
 
-# Stable hardware endpoints used by input capture and the optional legacy
-# echo-canceller. Normal playback deliberately does not use SPEAKER_SINK.
-SPEAKER_SINK = (
-    "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Speaker__sink"
-)
+from friday.core.shell import run_stdout
+
+# Stable hardware endpoint used by input capture.
 MIC_SOURCE = (
     "alsa_input.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Mic1__source"
 )
@@ -24,59 +20,29 @@ MIC_SOURCE = (
 DEVICE = "pulse"
 
 
-@dataclass
-class Routing:
-    sink: str | None
-    source: str | None
-    degraded: bool
-    reason: str
-
-
 def _names(kind: str) -> set[str]:
     """Sink or source node names currently present, or an empty set."""
-    try:
-        out = subprocess.run(
-            ["pactl", "list", "short", kind],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return set()
-    if out.returncode != 0:
+    out = run_stdout(["pactl", "list", "short", kind])
+    if out is None:
         return set()
     return {
         line.split("\t")[1]
-        for line in out.stdout.splitlines()
+        for line in out.splitlines()
         if len(line.split("\t")) > 1
     }
 
 
-def resolve() -> Routing:
-    """Use the system default output and the laptop mic when available."""
-    sources = _names("sources")
-    return Routing(
-        None,
-        MIC_SOURCE if MIC_SOURCE in sources else None,
-        False,
-        "system default output",
-    )
+def resolve() -> str | None:
+    """The laptop mic source when present, else None (system default input)."""
+    return MIC_SOURCE if MIC_SOURCE in _names("sources") else None
 
 
-def apply(routing: Routing | None = None) -> Routing:
+def apply() -> str | None:
     """Apply input selection while leaving playback on the system default."""
-    routing = routing or resolve()
+    source = resolve()
     os.environ.pop("PULSE_SINK", None)
-    if routing.source:
-        os.environ["PULSE_SOURCE"] = routing.source
+    if source:
+        os.environ["PULSE_SOURCE"] = source
     else:
         os.environ.pop("PULSE_SOURCE", None)
-    return routing
-
-
-def output_device() -> str:
-    return DEVICE
-
-
-def input_device() -> str:
-    return DEVICE
+    return source

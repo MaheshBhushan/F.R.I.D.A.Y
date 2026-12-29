@@ -20,7 +20,7 @@ preempted forever:
   * **Virtual nodes.** `module-echo-cancel` is itself a source-output
     (`node.name = echo-cancel-capture`, `node.virtual = true`, `Client: n/a`).
     It is infrastructure and permanently present; counting it means FRIDAY is
-    preempted by her own echo canceller for eternity.
+    preempted by an echo canceller for as long as it is loaded.
   * **FRIDAY's own stream**, matched on `application.process.id` against this
     process's PID. Exact, unlike the client name: PortAudio's Pulse client
     announces itself as "ALSA plug-in [python3.11]", which is neither unique

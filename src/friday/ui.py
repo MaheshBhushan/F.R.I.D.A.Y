@@ -33,7 +33,6 @@ THEME = Theme(
 )
 
 console = Console(theme=THEME, highlight=False)
-err = Console(theme=THEME, highlight=False, stderr=True)
 
 # ANSI Shadow lettering; each row gets one step of a gold-to-red gradient.
 _BANNER = (

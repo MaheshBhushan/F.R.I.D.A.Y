@@ -41,7 +41,6 @@ import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from enum import Enum
 
-from friday.audio.echocancel import EchoCancelModule
 from friday.audio.priority import FRIDAY_PRIORITY, Owner, parse_owners
 
 # Read-only re-inspection interval. Insurance against a dead subscription,
@@ -92,8 +91,6 @@ class AudioResourceManager:
         on_preempt: Callable[[list[Owner]], Awaitable[None] | None] | None = None,
         on_forget: Callable[[], None] | None = None,
         on_open: Callable[[], None] | None = None,
-        echo_cancel: EchoCancelModule | None = None,
-        manage_echo_cancel: bool = False,
     ) -> None:
         self._own_pid = own_pid if own_pid is not None else os.getpid()
         self._open_capture = open_capture
@@ -105,17 +102,11 @@ class AudioResourceManager:
         self._on_open = on_open
 
         self.state = MicState.AVAILABLE
-        self.echo_status = None
         self.owners: list[Owner] = []
         self.free = asyncio.Event()
         self.free.set()
         self.taken = asyncio.Event()
         self._watch_task: asyncio.Task | None = None
-        # Loaded on demand so the echo canceller's nodes append to the END of
-        # the device list instead of shifting every other capture device's
-        # index. See friday.audio.echocancel for the incident that motivated it.
-        self._echo = echo_cancel if echo_cancel is not None else (
-            EchoCancelModule() if manage_echo_cancel else None)
 
     # -- observation ------------------------------------------------------
 
@@ -225,10 +216,9 @@ class AudioResourceManager:
                 if proc is not None:
                     # SIGKILL, not SIGTERM: pactl handles SIGTERM in its main
                     # loop, which never runs while it is blocked writing into a
-                    # full pipe. Then communicate(), not wait(): wait() also
-                    # waits for stdout to close, and a reader paused by a full
-                    # buffer never sees that EOF. Both held stops for the full
-                    # 6 s drain (journal 2026-12-05: stuck at _watch > wait).
+                    # full pipe. communicate(), not wait(): wait() also waits
+                    # for stdout EOF, which a reader paused by a full buffer
+                    # never sees.
                     if proc.returncode is None:
                         with contextlib.suppress(ProcessLookupError):
                             proc.kill()
@@ -237,12 +227,6 @@ class AudioResourceManager:
             await asyncio.sleep(self._recheck)
 
     async def start(self) -> None:
-        if self._echo is not None:
-            status = await self._echo.ensure_loaded()
-            self.echo_status = status
-            if not status.available:
-                print(f"[friday] no echo cancellation ({status.reason}); "
-                      "running on the raw microphone", flush=True)
         if self._watch_task is None or self._watch_task.done():
             self._watch_task = asyncio.create_task(self._watch())
             await self.refresh()
@@ -253,10 +237,6 @@ class AudioResourceManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._watch_task
             self._watch_task = None
-        if self._echo is not None:
-            # Leaves the device list exactly as it was found, so nothing else
-            # on the machine gets renumbered by FRIDAY having run.
-            await self._echo.release()
 
     # -- state machine ----------------------------------------------------
 
@@ -294,20 +274,15 @@ class AudioResourceManager:
         preempted = False
         try:
             async with opener() as frames:
-                # Every freshly opened capture stream needs the wake detector
-                # re-armed, including the very first one. Firing this only on
-                # resume left the first stream of the process unguarded --
-                # exactly the one that drops its second frame, which openWakeWord
-                # scores as a wake word about a second later. That produced a
-                # phantom turn on every startup.
+                # Re-arm the wake detector on every fresh stream, including the
+                # first: it drops its second frame, which openWakeWord scores
+                # as a wake word.
                 if self._on_open is not None:
                     with contextlib.suppress(Exception):
                         self._on_open()
                 self._enter(MicState.FRIDAY_LISTENING)
                 # `lost` and `halt` live for the whole session; only the frame
-                # read is a new task per chunk. Creating, cancelling and
-                # gathering all three per 80ms frame was most of this loop's
-                # cost while nobody was speaking.
+                # read is a new task per chunk.
                 lost = asyncio.create_task(self.taken.wait())
                 halt = asyncio.create_task(stop.wait())
                 nxt: asyncio.Task | None = None
@@ -398,7 +373,7 @@ async def _sounddevice_capture(sample_rate: int = 16000,
     devices.apply()
     stream = sd.RawInputStream(
         samplerate=sample_rate, blocksize=blocksize, dtype="int16",
-        channels=1, callback=_callback, device=devices.input_device(),
+        channels=1, callback=_callback, device=devices.DEVICE,
     )
 
     async def _frames() -> AsyncIterator[bytes]:
