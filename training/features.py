@@ -19,6 +19,7 @@ import os
 import random
 import sys
 import wave
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -264,7 +265,7 @@ def main() -> int:
         "adversarial_real": sorted(clips.glob("adversarial_real/*.wav")),
     }
     for name, paths in groups.items():
-        seed = abs(hash(name)) % 10_000
+        seed = zlib.crc32(name.encode()) % 10_000  # hash() differs per process
         for mode in ("batch", "streaming"):
             if args.mode not in (mode, "both"):
                 continue

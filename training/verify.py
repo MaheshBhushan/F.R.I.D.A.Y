@@ -76,7 +76,12 @@ def main() -> int:
         # Same seed for every model, so two models hear identical rooms.
         rng = random.Random(0)
         out = []
-        for p in sorted(glob.glob(pattern))[:limit]:
+        # Spread over the sorted list: each adversarial phrase has its own
+        # directory, and the first `limit` paths would all be one phrase.
+        paths = sorted(glob.glob(pattern))
+        if len(paths) > limit:
+            paths = [paths[i * len(paths) // limit] for i in range(limit)]
+        for p in paths:
             audio = F._read_wav(Path(p))
             if audio is None or audio.size == 0:
                 continue

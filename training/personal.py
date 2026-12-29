@@ -113,11 +113,14 @@ def main() -> int:
     # talk itself stays useful as a negative in the background slices.
     from features import _room_tone
     tone = _room_tone(args.source / "background.wav")
+    if tone is None:
+        ap.error("background.wav has no speech-free part to use as room tone")
     excluded = {tuple(item.split(":")) for item in args.exclude.split(",") if item}
     for target in TARGETS:
         cut = [p for i, p in enumerate(phrases(read(args.source / f"{target}.wav")))
                if (target, str(i)) not in excluded]
-        train, test = cut[:-args.holdout], cut[-args.holdout:]
+        split = max(len(cut) - args.holdout, 0)
+        train, test = cut[:split], cut[split:]
         root = args.clips / target
         for name in ("positive_real", "positive_real_test", "adversarial_real"):
             shutil.rmtree(root / name, ignore_errors=True)
