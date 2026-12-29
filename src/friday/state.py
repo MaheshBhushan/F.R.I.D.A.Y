@@ -8,18 +8,15 @@ poll `snapshot()` whenever they need fresh state.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
 import time
 
-from friday import music
+import psutil
 
-try:
-    import psutil
-except ImportError:  # pragma: no cover - optional dep, degrade gracefully
-    psutil = None
+from friday import music
+from friday.core.shell import run_stdout
 
 _TTL_SECONDS = 1.0
 _cache: dict | None = None
@@ -51,18 +48,6 @@ def _redact(cmd: str) -> str:
     return _SECRET_RE.sub(lambda m: f"{m.group(1)}=***", cmd)
 
 
-def _run(argv: list[str], timeout: float = 2.0) -> str | None:
-    try:
-        out = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout, check=False
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if out.returncode != 0:
-        return None
-    return out.stdout
-
-
 def _popen(argv: list[str]) -> subprocess.Popen | None:
     try:
         return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -83,10 +68,6 @@ def _collect(proc: subprocess.Popen | None, timeout: float = 2.0) -> str | None:
     return out
 
 
-def _git_toplevel_proc() -> subprocess.Popen | None:
-    return _popen(["git", "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"])
-
-
 def _git_state(toplevel_out: str | None) -> dict | None:
     # `git status --porcelain` needs the repo root from the first call, so
     # it is launched only after that result lands; the other independent
@@ -97,7 +78,7 @@ def _git_state(toplevel_out: str | None) -> dict | None:
     if len(lines) < 2:
         return None
     root, branch = lines[0].strip(), lines[1].strip()
-    dirty_out = _run(["git", "-C", root, "status", "--porcelain"])
+    dirty_out = run_stdout(["git", "-C", root, "status", "--porcelain"])
     return {
         "root": root,
         "name": os.path.basename(root),
@@ -184,13 +165,9 @@ def _resources(project_root: str | None) -> dict:
     except OSError:
         res["load_avg"] = None
 
-    if psutil is not None:
-        vm = psutil.virtual_memory()
-        res["mem_used_gb"] = round((vm.total - vm.available) / 2**30, 1)
-        res["mem_total_gb"] = round(vm.total / 2**30, 1)
-    else:
-        res["mem_used_gb"] = None
-        res["mem_total_gb"] = None
+    vm = psutil.virtual_memory()
+    res["mem_used_gb"] = round((vm.total - vm.available) / 2**30, 1)
+    res["mem_total_gb"] = round(vm.total / 2**30, 1)
 
     battery_pct = None
     ac_online = None
@@ -223,13 +200,6 @@ def _resources(project_root: str | None) -> dict:
     return res
 
 
-def _focused_window() -> str | None:
-    # KDE Wayland has no cheap, stable way to query the focused window
-    # without a fragile compositor-specific hack (kdotool/D-Bus scripting
-    # that breaks across Plasma versions). Skipped per scope.
-    return None
-
-
 def _now_playing(out: str | None) -> str | None:
     now = music.parse_status(out)
     return now.describe() if now else None
@@ -247,7 +217,7 @@ def snapshot() -> dict:
 
     # Launch the independent external commands concurrently so their
     # fork/exec latency overlaps instead of stacking up sequentially.
-    git_proc = _git_toplevel_proc()
+    git_proc = _popen(["git", "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"])
     tmux_proc = _popen(
         [
             "tmux",
@@ -275,7 +245,6 @@ def snapshot() -> dict:
         "listening_ports": _listening_ports(ss_out),
         "notable_processes": _notable_processes(),
         "resources": _resources(git_state["root"] if git_state else os.getcwd()),
-        "focused_window": _focused_window(),
         "music": _now_playing(music_out),
     }
 
@@ -330,42 +299,3 @@ def summarize(snap: dict) -> str:
         return "No notable state detected."
     return " | ".join(lines)
 
-
-def _main() -> None:
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Print a world-state snapshot.")
-    parser.add_argument("--dump", action="store_true", help="print JSON + summary")
-    args = parser.parse_args()
-
-    if not args.dump:
-        parser.print_help()
-        return
-
-    global _cache, _cache_time
-    _cache = None
-    _cache_time = 0.0
-    t0 = time.perf_counter()
-    snap = snapshot()
-    cold_ms = (time.perf_counter() - t0) * 1000
-
-    t1 = time.perf_counter()
-    snapshot()
-    warm_cached_ms = (time.perf_counter() - t1) * 1000
-
-    time.sleep(_TTL_SECONDS + 0.05)
-    t2 = time.perf_counter()
-    snapshot()
-    warm_uncached_ms = (time.perf_counter() - t2) * 1000
-
-    print(json.dumps(snap, indent=2))
-    print()
-    print(summarize(snap))
-    print()
-    print(f"cold call: {cold_ms:.2f}ms")
-    print(f"cached call (within TTL): {warm_cached_ms:.2f}ms")
-    print(f"fresh call after TTL expiry: {warm_uncached_ms:.2f}ms")
-
-
-if __name__ == "__main__":
-    _main()

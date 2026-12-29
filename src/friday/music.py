@@ -3,9 +3,7 @@
 Three jobs, all through the `ytmx` entry in `~/.friday/clis.toml`:
 
 * **Ducking.** A voice turn pauses the music while the user speaks and FRIDAY
-  answers, then resumes it. The song in the microphone is what turned "pause
-  the music" into "spouse a music" and "boss", which then played songs with
-  those names.
+  answers, then resumes it; the song in the microphone corrupts transcripts.
 * **Reflexes.** Pause, resume, next, previous, volume, like and "what's
   playing" run at once, without the LLM.
 * **Context.** The world state names the song, so the LLM can read an unclear
@@ -16,12 +14,13 @@ Without a `ytmx` entry every function here is a no-op.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 import re
-import subprocess
 from dataclasses import dataclass
 
+from friday.core.shell import run_stdout
 from friday.tools import clis
 
 STATUS_TIMEOUT_S = 1.5
@@ -86,16 +85,10 @@ def read_status() -> NowPlaying | None:
     argv = status_argv()
     if argv is None:
         return None
-    try:
-        out = subprocess.run(argv, capture_output=True, text=True, timeout=STATUS_TIMEOUT_S, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return parse_status(out.stdout) if out.returncode == 0 else None
+    return parse_status(run_stdout(argv, STATUS_TIMEOUT_S))
 
 
 async def status() -> NowPlaying | None:
-    import asyncio
-
     return await asyncio.to_thread(read_status)
 
 

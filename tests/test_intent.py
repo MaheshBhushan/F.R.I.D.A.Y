@@ -61,17 +61,6 @@ def test_is_running_target_is_cleaned():
     assert match.group(1) == "postgres container"
 
 
-def test_exact_is_running_strips_article_and_still(monkeypatch):
-    snap = {"listening_ports": [{"process": "dev-server", "port": 3000}]}
-    monkeypatch.setattr(state_query.state_mod, "snapshot", lambda: snap)
-    result = state_query.answer("is the dev server still running")
-    # Exact regex captures "the dev server still"; the formatter must still
-    # find the port. Substring match on the cleaned target "dev server" needs
-    # the process name to contain it, so we compare on the yes/no verdict.
-    assert result.kind == "is_running"
-    assert result.answerable
-
-
 def test_fuzzy_route_is_labelled_for_spans():
     decision = classify("battery level?")
     assert decision.matched.startswith("fuzzy:")

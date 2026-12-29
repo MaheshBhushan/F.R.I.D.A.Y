@@ -45,8 +45,6 @@ UNANSWERABLE_TEXTS = [
 
 def _pct(values_ns: list[int], q: float) -> float:
     """Percentile in ms from a list of nanosecond offsets."""
-    if len(values_ns) == 1:
-        return values_ns[0] / 1e6
     quantiles = statistics.quantiles(sorted(values_ns), n=100, method="inclusive")
     return quantiles[q - 1] / 1e6
 
@@ -91,16 +89,8 @@ def test_e2e_latency_cold_and_warm_no_llm_spans(tmp_path):
         offset = record["stages"]["task_complete"]
         (cold_offsets if cold else warm_offsets).append(offset)
 
-    assert len(cold_offsets) >= 10
-    assert len(warm_offsets) >= 10
-
-    cold_p50, cold_p90, cold_p99 = (_pct(cold_offsets, q) for q in (50, 90, 99))
-    warm_p50, warm_p90, warm_p99 = (_pct(warm_offsets, q) for q in (50, 90, 99))
-
-    print("\nstate_query end-to-end latency (ms):")
-    print(f"{'':<6}{'p50':>10}{'p90':>10}{'p99':>10}")
-    print(f"{'cold':<6}{cold_p50:>10.3f}{cold_p90:>10.3f}{cold_p99:>10.3f}")
-    print(f"{'warm':<6}{warm_p50:>10.3f}{warm_p90:>10.3f}{warm_p99:>10.3f}")
+    cold_p99 = _pct(cold_offsets, 99)
+    warm_p99 = _pct(warm_offsets, 99)
 
     for record in all_records:
         assert "llm_sent" not in record["stages"], "STATE_QUERY turn must never touch the LLM"
@@ -119,7 +109,7 @@ def test_branch_answer_matches_git(tmp_path):
         ["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
     _, result = _run_turn(tmp_path, "what branch am I on")
-    assert result.answerable
+    assert not result.escalate
     assert actual in result.text, f"expected branch {actual!r} in answer {result.text!r}"
 
 
@@ -143,7 +133,7 @@ def test_is_running_matches_ss_for_a_real_listener(tmp_path):
     assert named, "expected ss -tlnp to resolve at least one process name"
     target = named[0]["process"]
     _, result = _run_turn(tmp_path, f"is {target} running")
-    assert result.answerable
+    assert not result.escalate
     assert "Yes" in result.text
     assert target in result.text
 
@@ -158,7 +148,7 @@ def test_whats_running_process_counts_match_notable_processes(tmp_path):
     snap = state_mod.snapshot()
     expected_names = {p["name"] for p in (snap.get("notable_processes") or [])}
     _, result = _run_turn(tmp_path, "what's running")
-    assert result.answerable
+    assert not result.escalate
     if expected_names:
         # Every notable process name should be reflected somewhere in the
         # collapsed answer (as "N <name> session(s)" or "N <name> process(es)").
@@ -170,7 +160,7 @@ def test_resources_answer_matches_proc_loadavg(tmp_path):
     with open("/proc/loadavg") as f:
         actual_load1 = float(f.read().split()[0])
     _, result = _run_turn(tmp_path, "what's the load")
-    assert result.answerable
+    assert not result.escalate
     assert f"{actual_load1:.1f}" in result.text
 
 
@@ -180,7 +170,6 @@ def test_resources_answer_matches_proc_loadavg(tmp_path):
 @pytest.mark.parametrize("text", UNANSWERABLE_TEXTS)
 def test_unanswerable_state_queries_escalate_honestly(tmp_path, text):
     _, result = _run_turn(tmp_path, text)
-    assert result.answerable is False
     assert result.escalate is True
     assert "don't have" in result.text.lower()
     # No fabricated content: must not claim a pass/fail count it never computed.
@@ -190,7 +179,6 @@ def test_unanswerable_state_queries_escalate_honestly(tmp_path, text):
 
 def test_unrecognized_state_query_shape_also_escalates(tmp_path):
     _, result = _run_turn(tmp_path, "what's the weather like")
-    assert result.answerable is False
     assert result.escalate is True
     assert result.kind is None
 

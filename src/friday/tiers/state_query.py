@@ -29,12 +29,6 @@ from friday.tiers.intent import normalize as _normalize
 _AGENT_NAMES = ("claude", "codex")
 
 
-# Question-kind matching (exact shapes + fuzzy paraphrases) lives in
-# `friday.tiers.intent`, shared with the router: router.py decides *whether*
-# something is routed here, intent.classify_kind decides *what kind* of state
-# question it is, and both consult the same table.
-
-
 @dataclass
 class StateAnswer:
     """Result of answer(). `escalate` is True whenever the snapshot could
@@ -42,7 +36,6 @@ class StateAnswer:
     reasoning tier instead of guessing."""
 
     text: str
-    answerable: bool
     escalate: bool
     kind: str | None
 
@@ -78,13 +71,11 @@ def _fmt_branch(snap: dict, match: re.Match | None) -> StateAnswer:
     if not git:
         return StateAnswer(
             "I can't tell - the current directory doesn't look like a git repo.",
-            answerable=False,
             escalate=True,
             kind="branch",
         )
     return StateAnswer(
         f"You're on {git['branch']} in {git['name']}{_dirty_suffix(git)}.",
-        answerable=True,
         escalate=False,
         kind="branch",
     )
@@ -98,7 +89,6 @@ def _fmt_agent_doing(snap: dict, match: re.Match | None) -> StateAnswer:
         bits = [f"{p['session']} ({p['command']}) in {p['path']}" for p in hits]
         return StateAnswer(
             f"{target.capitalize()} is running: " + "; ".join(bits) + ".",
-            answerable=True,
             escalate=False,
             kind="agent_doing",
         )
@@ -106,13 +96,11 @@ def _fmt_agent_doing(snap: dict, match: re.Match | None) -> StateAnswer:
     if procs:
         return StateAnswer(
             f"{target.capitalize()} has {len(procs)} process(es) running, but no tmux pane shows what it's doing.",
-            answerable=True,
             escalate=False,
             kind="agent_doing",
         )
     return StateAnswer(
         f"I don't see {target} running anywhere right now - no tmux pane or process for it.",
-        answerable=False,
         escalate=True,
         kind="agent_doing",
     )
@@ -124,7 +112,6 @@ def _fmt_whats_running(snap: dict, match: re.Match | None) -> StateAnswer:
     if not bits and not ports:
         return StateAnswer(
             "Nothing notable running right now.",
-            answerable=True,
             escalate=False,
             kind="whats_running",
         )
@@ -136,7 +123,6 @@ def _fmt_whats_running(snap: dict, match: re.Match | None) -> StateAnswer:
         parts.append("listening: " + ", ".join(port_bits))
     return StateAnswer(
         "; ".join(parts) + ".",
-        answerable=True,
         escalate=False,
         kind="whats_running",
     )
@@ -151,7 +137,6 @@ def _fmt_whats_happening(snap: dict, match: re.Match | None) -> StateAnswer:
     parts.append(running.text.rstrip("."))
     return StateAnswer(
         ". ".join(parts) + ".",
-        answerable=True,
         escalate=False,
         kind="whats_happening",
     )
@@ -169,13 +154,11 @@ def _fmt_in_progress(snap: dict, match: re.Match | None) -> StateAnswer:
     if not parts:
         return StateAnswer(
             "Nothing appears to be in progress right now.",
-            answerable=True,
             escalate=False,
             kind="in_progress",
         )
     return StateAnswer(
         "; ".join(parts) + ".",
-        answerable=True,
         escalate=False,
         kind="in_progress",
     )
@@ -202,27 +185,23 @@ def _fmt_is_running(snap: dict, match: re.Match | None) -> StateAnswer:
     if port_hit:
         return StateAnswer(
             f"Yes - {port_hit['process']} is listening on port {port_hit['port']}.",
-            answerable=True,
             escalate=False,
             kind="is_running",
         )
     if pane_hit:
         return StateAnswer(
             f"Yes - {pane_hit['session']} has a pane running {pane_hit['command']}.",
-            answerable=True,
             escalate=False,
             kind="is_running",
         )
     if proc_hit:
         return StateAnswer(
             f"Yes - {proc_hit['name']} is running (pid {proc_hit['pid']}).",
-            answerable=True,
             escalate=False,
             kind="is_running",
         )
     return StateAnswer(
         f"I don't see {target} running - no matching port, tmux pane, or process.",
-        answerable=True,
         escalate=False,
         kind="is_running",
     )
@@ -243,13 +222,11 @@ def _fmt_resources(snap: dict, match: re.Match | None) -> StateAnswer:
     if not bits:
         return StateAnswer(
             "I don't have resource numbers available right now.",
-            answerable=False,
             escalate=True,
             kind="resources",
         )
     return StateAnswer(
         ", ".join(bits) + ".",
-        answerable=True,
         escalate=False,
         kind="resources",
     )
@@ -259,7 +236,6 @@ def _fmt_unanswerable_failures(snap: dict, match: re.Match | None) -> StateAnswe
     return StateAnswer(
         "I don't have test or failure status in what I'm tracking right now - "
         "I only see running processes, ports, and git state, not build/test results.",
-        answerable=False,
         escalate=True,
         kind="failures",
     )
@@ -296,7 +272,6 @@ def answer(text: str, span: TurnSpan | None = None) -> StateAnswer:
     if kind is None:
         result = StateAnswer(
             "I don't have a way to answer that from what I'm tracking right now.",
-            answerable=False,
             escalate=True,
             kind=None,
         )

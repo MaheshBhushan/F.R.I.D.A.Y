@@ -21,7 +21,6 @@ themselves but the opening of a Tier 3 task when followed by more words
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from enum import Enum
 
@@ -83,8 +82,6 @@ _TIER1_BACKCHANNELS = (
 
 _TIER1_ALL_PHRASES = _TIER1_BARE_PHRASES + _TIER1_BACKCHANNELS
 
-_TIER1_PATTERNS = [re.compile(rf"^{re.escape(p)}$") for p in _TIER1_ALL_PHRASES]
-
 # Hardcoded action names for dispatch - no LLM, no lookup table beyond this dict.
 TIER1_ACTIONS = {
     "stop": "stop_playback",
@@ -98,26 +95,8 @@ TIER1_ACTIONS = {
 }
 
 
-# --- Tier 2: state queries answered from friday.state ------------------------
-#
-# The shapes themselves live in `friday.tiers.intent`, shared with the Tier 2
-# answerer so the two cannot drift. Exact regexes first, then a fuzzy topic
-# matcher for paraphrases ("battery level?", "which branch", "is anything
-# listening on 8080"). See that module for the design.
-
-
-_normalize = _intent.normalize
-
-
 def _matches_tier1(text: str) -> str | None:
-    for phrase, pattern in zip(_TIER1_ALL_PHRASES, _TIER1_PATTERNS, strict=True):
-        if pattern.match(text):
-            return phrase
-    return None
-
-
-def _matches_tier2(text: str) -> str | None:
-    return _intent.is_state_query(text)
+    return text if text in _TIER1_ALL_PHRASES else None
 
 
 def _is_ambiguous_partial(text: str) -> bool:
@@ -131,17 +110,13 @@ def _is_ambiguous_partial(text: str) -> bool:
     return text in _TIER1_BARE_PHRASES
 
 
-def _is_tier2_prefix(text: str) -> bool:
-    return _intent.is_prefix(text)
-
-
 def classify(text: str, is_final: bool = True) -> RouteDecision:
     """Classify `text` (partial or final transcript) into a tier.
 
     Returns tier=None when a partial prefix is ambiguous and the router
     should wait for more transcript rather than guess.
     """
-    norm = _normalize(text)
+    norm = _intent.normalize(text)
     if not norm:
         return RouteDecision(tier=None)
 
@@ -158,7 +133,7 @@ def classify(text: str, is_final: bool = True) -> RouteDecision:
         if music_args is not None:
             return RouteDecision(tier=Tier.REFLEX, matched=MUSIC_PREFIX + " ".join(music_args))
 
-    exact2 = _matches_tier2(norm)
+    exact2 = _intent.is_state_query(norm)
     if exact2 is not None:
         return RouteDecision(tier=Tier.STATE_QUERY, matched=exact2)
 
@@ -168,7 +143,7 @@ def classify(text: str, is_final: bool = True) -> RouteDecision:
         # guess Tier 3 out from under a possible "stop"/"wait"/etc.
         if any(p.startswith(norm) for p in _TIER1_BARE_PHRASES):
             return RouteDecision(tier=None)
-        if _is_tier2_prefix(norm):
+        if _intent.is_prefix(norm):
             return RouteDecision(tier=Tier.STATE_QUERY, matched="partial:" + norm)
         # Doesn't head toward any Tier 1/2 shape: it can only resolve to
         # Tier 3 no matter what follows, so it's safe to route now - this
@@ -196,13 +171,3 @@ def dispatch_tier1(decision: RouteDecision) -> str:
     if decision.matched and decision.matched.startswith(MUSIC_PREFIX):
         return decision.matched
     return TIER1_ACTIONS[decision.matched]
-
-
-def dispatch_tier2(decision: RouteDecision) -> str:
-    """Answer a Tier 2 state query from friday.state, no LLM/network beyond
-    the local snapshot() calls (subprocesses to git/tmux/ss, not network)."""
-    from friday import state as state_mod
-
-    assert decision.tier is Tier.STATE_QUERY
-    snap = state_mod.snapshot()
-    return state_mod.summarize(snap)

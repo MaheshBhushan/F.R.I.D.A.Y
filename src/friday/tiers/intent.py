@@ -13,9 +13,7 @@ Two layers, tried in order:
    sub-millisecond, offline.
 
 Both the router (does this go to Tier 2 at all?) and `state_query` (which
-formatter answers it?) call `classify_kind()` here, so they can no longer
-drift apart -- the earlier regex duplication routed utterances to Tier 2 that
-the answerer then could not match.
+formatter answers it?) call `classify_kind()` here, so they cannot drift.
 
 A false-positive Tier 2 route is cheap: `state_query.answer()` escalates to
 reasoning when the snapshot cannot honestly answer, so the fuzzy layer is
@@ -178,8 +176,6 @@ def fuzzy_kind(norm: str) -> tuple[str | None, re.Match | None]:
 
     Returns (kind, match) like the regex layer. `match` carries the captured
     target for `agent_doing` / `is_running`, otherwise None."""
-    if not norm:
-        return None, None
     tokens = _tokens(norm)
     if not tokens or len(tokens) > _MAX_FUZZY_WORDS:
         return None, None
@@ -240,6 +236,4 @@ def is_state_query(norm: str) -> str | None:
 
 
 def is_prefix(norm: str) -> bool:
-    if not norm:
-        return False
     return any(example.startswith(norm) for example in CANONICAL_EXAMPLES)
